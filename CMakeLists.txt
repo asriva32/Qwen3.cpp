@@ -33,9 +33,6 @@ endif()
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 find_package(Threads REQUIRED)
 
-# tokenizer_ffi: a small Rust static library over the Hugging Face tokenizers
-# crate, built by cargo with the committed Cargo.lock. The first build
-# downloads the crates from crates.io.
 find_program(QWEN3_CARGO cargo HINTS "$ENV{CARGO_HOME}/bin" "$ENV{HOME}/.cargo/bin")
 if(NOT QWEN3_CARGO)
     message(FATAL_ERROR
@@ -52,13 +49,12 @@ set(QWEN3_CARGO_FLAGS --release --locked)
 if(QWEN3_CARGO_OFFLINE)
     list(APPEND QWEN3_CARGO_FLAGS --offline)
 endif()
-# Always the optimized Rust build, whatever CMAKE_BUILD_TYPE is.
 add_custom_command(
     OUTPUT "${QWEN3_FFI_LIB}"
     COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${QWEN3_FFI_TARGET_DIR}"
             "${QWEN3_CARGO}" build ${QWEN3_CARGO_FLAGS}
             --manifest-path "${QWEN3_FFI_DIR}/Cargo.toml"
-    # So that a tokenizer_ffi/.cargo/config.toml (vendored crates) applies.
+    # Picks up tokenizer_ffi/.cargo/config.toml (vendored crates).
     WORKING_DIRECTORY "${QWEN3_FFI_DIR}"
     DEPENDS "${QWEN3_FFI_DIR}/Cargo.toml" "${QWEN3_FFI_DIR}/Cargo.lock"
             "${QWEN3_FFI_DIR}/src/lib.rs"
@@ -133,7 +129,6 @@ if(BUILD_TESTING)
         COMMAND qwen3_validation_tests
                 "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
 
-    # Token IDs compared with the Hugging Face tokenizer on a committed corpus.
     add_executable(qwen3_tokenizer_tests tests/test_tokenizer.cpp)
     target_link_libraries(qwen3_tokenizer_tests PRIVATE qwen3_core)
     foreach(corpus added_tokens normalized_tokens unicode normalized_unicode)
@@ -152,7 +147,6 @@ if(BUILD_TESTING)
                 -DMODEL=${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model
                 -P ${PROJECT_SOURCE_DIR}/tests/cli_context_limit.cmake)
 
-    # convert.py's config handling. Standard library only.
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME qwen3_convert_tests
@@ -162,8 +156,7 @@ if(BUILD_TESTING)
         message(STATUS "Python 3 not found; convert.py tests are not registered")
     endif()
 
-    # Model-level parity against committed reference logits. The CUDA entry is
-    # always registered so that a run without CUDA shows up as skipped.
+    # The CUDA entry is always registered so that it shows up as skipped.
     add_executable(qwen3_parity_tests tests/test_parity.cpp)
     target_link_libraries(qwen3_parity_tests PRIVATE qwen3_core)
     if(QWEN3_ENABLE_CUDA)

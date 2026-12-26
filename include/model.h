@@ -32,8 +32,7 @@ public:
     Model& operator=(Model&&) = delete;
 
     const Config* GetConfig() const noexcept;
-    // Host copy of the logits of the most recent forward pass. During Generate,
-    // the on_token callback sees the logits that produced that token.
+    // In Generate's on_token callback: the logits that produced that token.
     std::vector<float> CopyLogits() const;
     const std::unordered_map<std::string, TensorInfo>& GetTensorIndex() const noexcept;
     

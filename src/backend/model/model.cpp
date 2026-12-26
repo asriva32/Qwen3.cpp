@@ -31,8 +31,6 @@ auto BuildDeviceArray(float*& a, size_t size, Device device) -> void {
     }
 }
 
-// Embedding lookups index the table with the token ID, so an ID outside
-// [0, vocab_size) would read outside it.
 auto CheckTokenId(std::int32_t token, std::int32_t vocab_size) -> void {
     if (token < 0 || token >= vocab_size) {
         throw std::out_of_range(
@@ -368,7 +366,6 @@ auto Model::Generate(
             std::to_string(config.max_seq_len) + " tokens; use a larger --context-length"
         );
     }
-    // Reject the whole prompt before any chunk runs.
     for (const auto token : prompt_tokens) {
         CheckTokenId(token, config.vocab_size);
     }
@@ -436,8 +433,7 @@ auto Model::Generate(
         if (result.tokens.size() == max_generated_tokens) {
             break;
         }
-        // The sampled token needs a cache slot at pos. There is none past the
-        // context length, so stop instead of overwriting the cache.
+        // The sampled token needs a cache slot at pos; past the context there is none.
         if (pos >= config.max_seq_len) {
             throw std::out_of_range(
                 "Generation reached the context length of " +

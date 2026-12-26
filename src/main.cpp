@@ -146,9 +146,7 @@ Options ParseOptions(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    // Errors from Generate are about the run, not the options: no usage text.
     bool generating = false;
-    // Set when the first token is printed; an error then ends that line first.
     bool printed = false;
     try {
         const Options options = ParseOptions(argc, argv);
@@ -187,7 +185,6 @@ int main(int argc, char** argv) {
                   << (result.stats.stopped_on_eos ? "eos" : "token_limit") << '\n';
     } catch (const std::exception& error) {
         if (generating) {
-            // Keep the text printed so far and end its line.
             if (printed) std::cout << std::endl;
             std::cerr << "error: " << error.what() << '\n';
             return 1;

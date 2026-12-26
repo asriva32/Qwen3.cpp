@@ -172,8 +172,7 @@ void TestTemperatureSampler() {
     }
 }
 
-// Byte-level BPE in tokenizer.json form: vocabulary keys use the GPT-2 byte
-// alphabet ("\u0120" is the space byte).
+// "\u0120" is the space byte in the GPT-2 byte alphabet.
 constexpr std::string_view kTinyTokenizerJson = R"({
   "version": "1.0",
   "added_tokens": [{"id": 6, "content": "<|special|>", "single_word": false,
@@ -213,8 +212,6 @@ void TestTokenizer() {
     }
 }
 
-// Truncation and padding saved in a tokenizer.json must not change the
-// prompt: Encode returns exactly the IDs of the same tokenizer without them.
 void TestTokenizerIgnoresTruncationAndPadding() {
     const std::string json(kTinyTokenizerJson);
     const auto with = [&](std::string_view settings) {
@@ -245,8 +242,6 @@ void TestTokenizerIgnoresTruncationAndPadding() {
     }
 }
 
-// Bad input reaches the Rust library; it must come back as a C++ exception
-// rather than abort the process.
 void TestTokenizerErrors() {
     const std::string bad_json[] = {"", "{", "not json", "{}", "[1, 2]",
                                     R"({"model": {"type": "BPE"}})", "{\"\xff\": 1}"};

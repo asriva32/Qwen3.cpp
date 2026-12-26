@@ -1,9 +1,3 @@
-# The CLI at the context length: an exact fit succeeds; one token more keeps the
-# text printed so far, prints the error on its own line without usage text and
-# exits nonzero. An error before the first token (a prompt longer than the
-# context, a token outside the vocabulary) prints only the error: no usage text
-# and no blank line.
-#
 # Usage: cmake -DQWEN3=path/to/qwen3 -DMODEL=tests/parity/tiny.qwen3model -P this
 set(prompt 11,48,85,25,62,2,39,76,16,53,90,30)
 set(args --model "${MODEL}" --context-length 16 --greedy --no-eos)
@@ -15,7 +9,6 @@ if(NOT result EQUAL 0)
 endif()
 string(REGEX MATCH "^[^\n]*" fit_text "${fit_output}")
 
-# Runs the CLI, expecting failure with exactly this stdout and stderr.
 function(expect_error name expected_output expected_error)
     execute_process(COMMAND "${QWEN3}" ${args} ${ARGN}
         RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)

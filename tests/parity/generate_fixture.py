@@ -19,14 +19,13 @@ from transformers.models.qwen3 import modeling_qwen3
 HERE = Path(__file__).resolve().parent
 CONVERT = HERE.parents[1] / "convert.py"
 ROPE_THETA = 1_000_000.0
-# Odd sizes on purpose: they leave partial tiles in the CUDA matmul (tile 16).
+# Odd sizes leave partial tiles in the CUDA matmul (tile 16).
 VOCAB = 97
-# Prompt lengths around the prefill batch size of 128.
 PROMPT_LENGTHS = (1, 128, 129)
 STEPS = 6  # one prefill result plus five decode steps
 CONTEXT = 256
-# Far above twice the C++ test's tolerance, so a within-tolerance error cannot
-# change the greedy token. Prompts with a closer top-1/top-2 pair are redrawn.
+# Far above twice the C++ tolerance, so a tolerated error cannot change the
+# greedy token.
 MIN_MARGIN = 0.06
 
 
@@ -62,7 +61,7 @@ def build_model() -> Qwen3ForCausalLM:
         max_position_embeddings=4096,
         rope_parameters={"rope_type": "default", "rope_theta": ROPE_THETA},
         rms_norm_eps=1e-6,
-        # Larger than usual so attention is far from uniform and position matters.
+        # Large so that attention is far from uniform and position matters.
         initializer_range=0.15,
         tie_word_embeddings=True,
         bos_token_id=0,
@@ -71,7 +70,7 @@ def build_model() -> Qwen3ForCausalLM:
     )
     model = Qwen3ForCausalLM(config)
     with torch.no_grad():
-        # Norm weights default to ones, which would hide ordering or indexing bugs.
+        # Norm weights of ones would hide ordering or indexing bugs.
         for name, parameter in model.named_parameters():
             if "norm" in name:
                 parameter.uniform_(0.6, 1.4)
@@ -102,7 +101,6 @@ def main() -> None:
         source = Path(directory)
         model.save_pretrained(source)
 
-        # convert.py reads a flat rope_theta, as in the published Qwen3 configs.
         config_path = source / "config.json"
         config = json.loads(config_path.read_text())
         config.pop("rope_parameters", None)
@@ -122,8 +120,8 @@ def main() -> None:
             check=True,
         )
 
-        # Reference: the same BF16-rounded weights, computed in f32. Reload from
-        # disk: casting the in-memory model would round the RoPE frequencies too.
+        # Reload from disk: casting the in-memory model would round the RoPE
+        # frequencies too.
         reference = Qwen3ForCausalLM.from_pretrained(
             source, dtype=torch.float32, attn_implementation="eager"
         ).eval()

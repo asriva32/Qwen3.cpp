@@ -1,8 +1,4 @@
-//! C ABI over the Hugging Face `tokenizers` crate, used by src/backend/tokenizer.
-//!
-//! Every function returns null on success or an error message owned by the
-//! caller (free it with `qwen3_tokenizer_free_error`). Panics are caught, so
-//! no input makes the process abort. See include/qwen3_tokenizer_ffi.h.
+//! C ABI: see include/qwen3_tokenizer_ffi.h.
 
 use std::ffi::{c_char, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -22,7 +18,6 @@ fn error_string(message: impl Into<Vec<u8>>) -> *mut c_char {
     CString::new(bytes).map_or(ptr::null_mut(), CString::into_raw)
 }
 
-/// Runs `body`, turning an `Err` or a panic into an error string.
 fn guarded(body: impl FnOnce() -> Result<(), String>) -> *mut c_char {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(())) => ptr::null_mut(),
@@ -39,7 +34,7 @@ fn guarded(body: impl FnOnce() -> Result<(), String>) -> *mut c_char {
 }
 
 /// # Safety
-/// `data` must point to `len` readable bytes (or be anything if `len` is 0).
+/// `data` must point to `len` readable bytes unless `len` is 0.
 unsafe fn bytes<'a>(data: *const u8, len: usize) -> &'a [u8] {
     if len == 0 {
         &[]
@@ -48,8 +43,6 @@ unsafe fn bytes<'a>(data: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
-/// Builds a tokenizer from tokenizer.json bytes and stores it in `*out`.
-///
 /// # Safety
 /// `json` must point to `len` readable bytes and `out` must be writable.
 #[no_mangle]
@@ -67,9 +60,7 @@ pub unsafe extern "C" fn qwen3_tokenizer_load(
             .map_err(|e| format!("tokenizer.json is not valid UTF-8: {e}"))?;
         let mut inner = Tokenizer::from_str(text)
             .map_err(|e| format!("cannot load tokenizer.json: {e}"))?;
-        // A tokenizer.json may save truncation and padding settings. They
-        // would cut or pad every prompt, so drop them: encode returns the
-        // full IDs of the text.
+        // Saved truncation or padding would cut or pad every prompt.
         inner
             .with_truncation(None)
             .map_err(|e| format!("cannot disable truncation: {e}"))?;
@@ -79,9 +70,6 @@ pub unsafe extern "C" fn qwen3_tokenizer_load(
     })
 }
 
-/// Encodes UTF-8 `text` without special tokens. On success `*ids` holds
-/// `*count` IDs, to be released with `qwen3_tokenizer_free_ids`.
-///
 /// # Safety
 /// `tokenizer` must come from `qwen3_tokenizer_load`, `text` must point to
 /// `len` readable bytes, and `ids` and `count` must be writable.

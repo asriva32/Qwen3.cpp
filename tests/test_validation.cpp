@@ -1,7 +1,4 @@
-// The CPU path must reject token IDs outside the vocabulary and context lengths
-// outside [1, model maximum].
-//
-// Usage: qwen3_validation_tests MODEL (the tiny parity model)
+// Usage: qwen3_validation_tests tests/parity/tiny.qwen3model
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -12,14 +9,11 @@
 
 namespace {
 
-// Properties of tests/parity/tiny.qwen3model.
 constexpr int kVocabSize = 97;
 constexpr int kModelMaxContext = 4096;
 
 int failures = 0;
 
-// Runs body and records a failure unless it throws std::out_of_range with a
-// message containing expected.
 template <typename Body>
 void ExpectOutOfRange(const std::string& name, const std::string& expected, Body body) {
     std::cout << name << ": " << std::flush;
@@ -57,7 +51,6 @@ int main(int argc, char** argv) {
                 "context length " + std::to_string(length), "Context length",
                 [&] { Model model(path, length); });
         }
-        // Valid limits, including the constructor's and CLI's default of 512.
         Model smallest(path, 1);
         Model usual(path);
         Model largest(path, kModelMaxContext);

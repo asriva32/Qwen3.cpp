@@ -1,10 +1,4 @@
-// Model-level parity test: greedy generation on a tiny committed model, comparing
-// the full logit vector after prefill and after every decode step.
-//
 // Usage: qwen3_parity_tests (cpu|cuda) FIXTURE_DIR
-//
-// reference_logits.txt comes from Hugging Face Transformers. The same binary
-// also checks that generation stops with an error at the context length.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -26,13 +20,10 @@ namespace {
 
 constexpr int kSkipped = 77;
 
-// Largest allowed |actual - expected| for any single logit (logits here reach a
-// magnitude of about 3). The reference already rounds K/V to BF16 like the
-// engine, so what remains is f32 summation order and libm differences. Measured
-// maximum errors for prompts of 1, 128 and 129 tokens: CPU 8.9e-7, 2.8e-6,
-// 2.9e-6; CUDA 9.5e-7, 1.9e-6, 1.6e-6. 1e-4 leaves a margin of over 30x and is
-// about 140x below the 0.014 error from caching in the wrong precision. See
-// tests/parity/README.md.
+// Per logit (magnitudes up to about 3). The reference rounds K/V to BF16 like
+// the engine, so only f32 summation order and libm differ: measured at most
+// 2.9e-6 (CPU) and 1.9e-6 (CUDA), over 30x below this and about 140x below the
+// 0.014 from caching in the wrong precision. See tests/parity/README.md.
 constexpr float kTolerance = 1e-4f;
 
 struct Step {
@@ -120,7 +111,6 @@ bool Check(const Case& c, const std::vector<Step>& actual) {
             worst = std::max(worst, error);
         }
         if (actual[i].token != expected.token) {
-            // Later steps would follow a different sequence.
             if (failure.empty()) {
                 failure = "wrong token at step " + std::to_string(i);
             }
@@ -141,10 +131,8 @@ std::vector<std::int32_t> OverflowPrompt(int length) {
     return prompt;
 }
 
-// A prompt of P tokens in a context of C leaves room for C - P forward passes,
-// so C - P + 1 tokens: the last sampled token needs none. That exact fit must
-// succeed and match a run with room to spare; one token more must fail with
-// std::out_of_range after the first C - P + 1 tokens.
+// A prompt of P tokens in a context of C fits C - P + 1 generated tokens: the
+// last sampled token needs no forward pass.
 bool CheckContextLimit(const std::string& fixture, int context_length,
                        int prompt_length, Device device) {
     const std::string name = "context_" + std::to_string(context_length) +
@@ -198,8 +186,6 @@ bool CheckContextLimit(const std::string& fixture, int context_length,
     }
 }
 
-// A prompt longer than the context fails up front, before any token, with a
-// message naming both lengths and --context-length.
 bool CheckPromptTooLong(const std::string& fixture, int context_length, Device device) {
     const std::string name = "context_" + std::to_string(context_length) + "_prompt_" +
         std::to_string(context_length + 1) + "_too_long";
@@ -262,8 +248,7 @@ int main(int argc, char** argv) {
         for (const auto& c : cases) {
             passed &= Check(c, Run(fixture, c, device));
         }
-        // Context and prompt lengths: decode only, a prompt that fills the
-        // context, and a prompt in two prefill chunks.
+        // Decode only, a prompt that fills the context, two prefill chunks.
         for (const auto [context_length, prompt_length] :
              {std::pair{16, 12}, std::pair{16, 16}, std::pair{130, 129}}) {
             passed &= CheckContextLimit(fixture, context_length, prompt_length, device);

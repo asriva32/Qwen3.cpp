@@ -1,13 +1,6 @@
-// Encodes each committed text and compares the IDs with the ones the Hugging
-// Face tokenizer produced (tests/tokenizer/generate_fixture.py).
-//
 // Usage: qwen3_tokenizer_tests MODEL CASES
+//    or: qwen3_tokenizer_tests --token-options MODEL SCRATCH_FILE
 // Each line of CASES is the UTF-8 text in hex, then the expected IDs.
-//
-// Or: qwen3_tokenizer_tests --token-options MODEL SCRATCH_FILE
-// Sets lstrip, rstrip and single_word in turn on the added token <custom> of
-// MODEL, written to SCRATCH_FILE, and compares the IDs with the ones from
-// tests/tokenizer/token_options.py (tokenizers 0.23.2).
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -107,8 +100,6 @@ int main(int argc, char** argv) {
         }
         std::cout << cases - failures << " of " << cases << " cases match\n";
 
-        // Hugging Face takes only UTF-8 text: other bytes must give a C++
-        // exception, not an abort in the Rust code.
         for (const std::string text : {"\xff", "a\xc3", "\xc3(x", "\xe2\x82 \xed\xa0\x80",
                                        "\xf4\x90\x80\x80'\x80", "\xc0\xaf\xf0\x9f\x98"}) {
             try {

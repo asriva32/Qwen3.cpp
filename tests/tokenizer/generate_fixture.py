@@ -38,9 +38,8 @@ ADDED_TOKEN_CORPUS = [
     "<think ><thin k> <THINK> <|> <| im_end |> <|unknown|>",
 ]
 
-# Tokens added with add_tokens(), as a fine-tune would; Hugging Face gives them
-# normalized=true. "<|im_start|>user" contains a normalized=false token, which
-# is matched first; "<custom>" and "<custom>x" share a prefix.
+# add_tokens() gives normalized=true. "<|im_start|>user" contains a
+# normalized=false token, which is matched first.
 NORMALIZED_TOKENS = ["<custom>", "<custom>x", "zq zq", "<|im_start|>user", "custom_tok"]
 
 NORMALIZED_TOKEN_CORPUS = [
@@ -82,8 +81,8 @@ UNICODE_CORPUS = [
     "<think>Cafe\u0301²</think>",
 ]
 
-# Added tokens with normalized=true are matched after NFC, against their own
-# NFC form: "cafe\u0301!" is stored decomposed and matches "café!".
+# normalized=true tokens are matched after NFC against their own NFC form:
+# "cafe\u0301!" matches "café!".
 NORMALIZED_UNICODE_TOKENS = ["café", "cafe\u0301!", "\u212b", "x\u0327\u0301"]
 
 NORMALIZED_UNICODE_CORPUS = [
@@ -97,7 +96,6 @@ NORMALIZED_UNICODE_CORPUS = [
     "<think>cafe\u0301</think>",
 ]
 
-# name: (corpus, tokens added on top of the Qwen3 tokenizer)
 CORPORA = {
     "added_tokens": (ADDED_TOKEN_CORPUS, []),
     "normalized_tokens": (NORMALIZED_TOKEN_CORPUS, NORMALIZED_TOKENS),
@@ -150,7 +148,7 @@ def write_fixture(name: str, corpus: list[str], full: dict) -> None:
         lines.append(f"{text.encode().hex()} " + " ".join(map(str, ids)))
     (HERE / f"{name}.txt").write_text("\n".join(lines) + "\n")
 
-    # The smallest model the loader accepts; only its tokenizer is under test.
+    # The smallest model the loader accepts.
     config = {
         "architectures": ["Qwen3ForCausalLM"],
         "hidden_act": "silu",

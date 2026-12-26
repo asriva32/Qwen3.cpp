@@ -47,7 +47,6 @@ std::vector<std::string> LoadVocabulary(const Model& model) {
     return vocabulary;
 }
 
-// Throws the error message returned by a tokenizer_ffi call, if any.
 void Check(char* error) {
     if (error == nullptr) return;
     std::string message = error;
