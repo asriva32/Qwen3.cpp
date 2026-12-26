@@ -31,6 +31,18 @@ auto BuildDeviceArray(float*& a, size_t size, Device device) -> void {
     }
 }
 
+// Embedding lookups index the table with the token ID, so an ID outside
+// [0, vocab_size) would read outside it.
+auto CheckTokenId(std::int32_t token, std::int32_t vocab_size) -> void {
+    if (token < 0 || token >= vocab_size) {
+        throw std::out_of_range(
+            "Token id " + std::to_string(token) +
+            " is outside the vocabulary of " + std::to_string(vocab_size) +
+            " tokens"
+        );
+    }
+}
+
 } // namespace
 
 auto Model::GetConfig() const noexcept -> const Config* {
@@ -57,6 +69,13 @@ auto Model::InitializeInference(int context_length) -> void {
         return;
     }
     auto& config = GetInferenceConfig();
+    if (context_length <= 0 || context_length > model_max_seq_len_) {
+        throw std::out_of_range(
+            "Context length " + std::to_string(context_length) +
+            " must be between 1 and the model maximum of " +
+            std::to_string(model_max_seq_len_)
+        );
+    }
     config.max_seq_len = context_length;
     using bf16 = std::bfloat16_t;
 
@@ -202,9 +221,7 @@ auto Model::PrefillGPU(
 
     for (auto t{0uz}; t < num_tokens; ++t) {
         const auto token = tokens[t];
-        if (token < 0 || token >= config.vocab_size) {
-            throw std::out_of_range("Token id is outside the vocabulary");
-        }
+        CheckTokenId(token, config.vocab_size);
         const auto* embedding_row =
             embedding_.data + static_cast<size_t>(token) * config.dim;
         auto* destination =
@@ -296,7 +313,7 @@ auto Model::PrefillCPU(
 
     for (auto t{0uz}; t < num_tokens; ++t) {
         const auto token = tokens[t];
-        
+        CheckTokenId(token, config.vocab_size);
         const auto* embedding_row =
             embedding_.data + static_cast<size_t>(token) * config.dim;
         auto* destination =
@@ -346,6 +363,10 @@ auto Model::Generate(
     const auto& config = GetInferenceConfig();
     if (prompt_tokens.size() > static_cast<size_t>(config.max_seq_len)) {
         throw std::out_of_range("Prompt exceeds maximum context length");
+    }
+    // Reject the whole prompt before any chunk runs.
+    for (const auto token : prompt_tokens) {
+        CheckTokenId(token, config.vocab_size);
     }
     const size_t batch_size = std::min(prompt_tokens.size(), kPrefillBatchSize);
 

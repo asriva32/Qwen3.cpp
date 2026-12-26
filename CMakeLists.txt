@@ -82,6 +82,12 @@ if(BUILD_TESTING)
     target_link_libraries(qwen3_tests PRIVATE qwen3_core)
     add_test(NAME qwen3_tests COMMAND qwen3_tests)
 
+    add_executable(qwen3_validation_tests tests/test_validation.cpp)
+    target_link_libraries(qwen3_validation_tests PRIVATE qwen3_core)
+    add_test(NAME qwen3_validation_tests
+        COMMAND qwen3_validation_tests
+                "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
+
     # Model-level parity against committed reference logits. The CUDA entry is
     # always registered so that a run without CUDA shows up as skipped.
     add_executable(qwen3_parity_tests tests/test_parity.cpp)
