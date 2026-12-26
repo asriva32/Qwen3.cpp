@@ -21,6 +21,9 @@ jobs:
           sudo apt-get install --yes cuda-compiler-13-4 cuda-cudart-dev-13-4
           echo "/usr/local/cuda-13.4/bin" >> "$GITHUB_PATH"
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Configure
         env:
           CC: gcc-14

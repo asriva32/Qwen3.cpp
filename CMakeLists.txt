@@ -31,6 +31,49 @@ if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
 endif()
 
 find_package(OpenMP REQUIRED COMPONENTS CXX)
+find_package(Threads REQUIRED)
+
+# tokenizer_ffi: a small Rust static library over the Hugging Face tokenizers
+# crate, built by cargo with the committed Cargo.lock. The first build
+# downloads the crates from crates.io.
+find_program(QWEN3_CARGO cargo HINTS "$ENV{CARGO_HOME}/bin" "$ENV{HOME}/.cargo/bin")
+if(NOT QWEN3_CARGO)
+    message(FATAL_ERROR
+        "cargo was not found. Qwen3.cpp needs a Rust toolchain to build its "
+        "tokenizer (tokenizer_ffi/): install one from https://rustup.rs, or set "
+        "QWEN3_CARGO to the cargo executable."
+    )
+endif()
+option(QWEN3_CARGO_OFFLINE "Build tokenizer_ffi with cargo --offline" OFF)
+set(QWEN3_FFI_DIR "${PROJECT_SOURCE_DIR}/tokenizer_ffi")
+set(QWEN3_FFI_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/tokenizer_ffi")
+set(QWEN3_FFI_LIB "${QWEN3_FFI_TARGET_DIR}/release/libqwen3_tokenizer_ffi.a")
+set(QWEN3_CARGO_FLAGS --release --locked)
+if(QWEN3_CARGO_OFFLINE)
+    list(APPEND QWEN3_CARGO_FLAGS --offline)
+endif()
+# Always the optimized Rust build, whatever CMAKE_BUILD_TYPE is.
+add_custom_command(
+    OUTPUT "${QWEN3_FFI_LIB}"
+    COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${QWEN3_FFI_TARGET_DIR}"
+            "${QWEN3_CARGO}" build ${QWEN3_CARGO_FLAGS}
+            --manifest-path "${QWEN3_FFI_DIR}/Cargo.toml"
+    # So that a tokenizer_ffi/.cargo/config.toml (vendored crates) applies.
+    WORKING_DIRECTORY "${QWEN3_FFI_DIR}"
+    DEPENDS "${QWEN3_FFI_DIR}/Cargo.toml" "${QWEN3_FFI_DIR}/Cargo.lock"
+            "${QWEN3_FFI_DIR}/src/lib.rs"
+    COMMENT "Building tokenizer_ffi (Rust) with cargo"
+    VERBATIM
+)
+add_custom_target(qwen3_tokenizer_ffi_build DEPENDS "${QWEN3_FFI_LIB}")
+add_library(qwen3_tokenizer_ffi STATIC IMPORTED)
+set_target_properties(qwen3_tokenizer_ffi PROPERTIES
+    IMPORTED_LOCATION "${QWEN3_FFI_LIB}"
+    INTERFACE_INCLUDE_DIRECTORIES "${QWEN3_FFI_DIR}/include"
+    # From `cargo rustc -- --print native-static-libs`.
+    INTERFACE_LINK_LIBRARIES "Threads::Threads;${CMAKE_DL_LIBS};m;rt;util;gcc_s"
+)
+add_dependencies(qwen3_tokenizer_ffi qwen3_tokenizer_ffi_build)
 
 add_library(qwen3_core STATIC
     src/backend/layers/layers.cpp
@@ -56,6 +99,8 @@ target_include_directories(qwen3_core
 target_link_libraries(qwen3_core
     PUBLIC
         OpenMP::OpenMP_CXX
+    PRIVATE
+        qwen3_tokenizer_ffi
 )
 target_compile_definitions(qwen3_core
     PUBLIC QWEN3_HAS_CUDA=$<BOOL:${QWEN3_ENABLE_CUDA}>
