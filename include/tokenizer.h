@@ -36,7 +36,9 @@ private:
     std::vector<std::string> vocabulary_;
     std::unordered_map<std::string, std::int32_t> token_ids_;
     std::unordered_map<Merge, std::size_t, PairHash> merge_ranks_;
+    // Added tokens matched in the raw input, then in the normalized text.
     std::vector<std::pair<std::string, std::int32_t>> special_tokens_;
+    std::vector<std::pair<std::string, std::int32_t>> normalized_tokens_;
 };
 
 [[nodiscard]] std::string FormatChatPrompt(std::string_view prompt);

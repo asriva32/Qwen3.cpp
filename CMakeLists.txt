@@ -88,6 +88,20 @@ if(BUILD_TESTING)
         COMMAND qwen3_validation_tests
                 "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
 
+    # Token IDs compared with the Hugging Face tokenizer on a committed corpus.
+    add_executable(qwen3_tokenizer_tests tests/test_tokenizer.cpp)
+    target_link_libraries(qwen3_tokenizer_tests PRIVATE qwen3_core)
+    foreach(corpus added_tokens normalized_tokens)
+        add_test(NAME qwen3_tokenizer_${corpus}
+            COMMAND qwen3_tokenizer_tests
+                    "${PROJECT_SOURCE_DIR}/tests/tokenizer/${corpus}.qwen3model"
+                    "${PROJECT_SOURCE_DIR}/tests/tokenizer/${corpus}.txt")
+    endforeach()
+    add_test(NAME qwen3_tokenizer_unsupported_options
+        COMMAND qwen3_tokenizer_tests --unsupported-options
+                "${PROJECT_SOURCE_DIR}/tests/tokenizer/normalized_tokens.qwen3model"
+                "${CMAKE_CURRENT_BINARY_DIR}/unsupported_option.qwen3model")
+
     # convert.py's config handling. Standard library only.
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)

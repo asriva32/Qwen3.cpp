@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -45,6 +46,74 @@ public:
     void Expect(char value) {
         if (!Consume(value)) {
             throw std::runtime_error("Malformed tokenizer JSON");
+        }
+    }
+
+    std::int32_t Integer() {
+        SkipWhitespace();
+        std::int32_t value = 0;
+        const auto [end, error] = std::from_chars(
+            json_.data() + position_, json_.data() + json_.size(), value);
+        if (error != std::errc{}) {
+            throw std::runtime_error("Invalid tokenizer JSON integer");
+        }
+        position_ = static_cast<std::size_t>(end - json_.data());
+        return value;
+    }
+
+    bool Boolean() {
+        SkipWhitespace();
+        for (const std::string_view literal : {"true", "false"}) {
+            if (json_.substr(position_, literal.size()) == literal) {
+                position_ += literal.size();
+                return literal == "true";
+            }
+        }
+        throw std::runtime_error("Invalid tokenizer JSON boolean");
+    }
+
+    // Calls member(key) for each member of an object. member must consume the
+    // value and return false to stop early.
+    template <typename Member>
+    void Object(Member member) {
+        Expect('{');
+        if (Consume('}')) return;
+        while (true) {
+            const auto key = String();
+            Expect(':');
+            if (!member(key) || Consume('}')) return;
+            Expect(',');
+        }
+    }
+
+    // Calls element() for each element of an array. element must consume it.
+    template <typename Element>
+    void Array(Element element) {
+        Expect('[');
+        if (Consume(']')) return;
+        while (true) {
+            element();
+            if (Consume(']')) return;
+            Expect(',');
+        }
+    }
+
+    void SkipValue() {
+        SkipWhitespace();
+        if (position_ >= json_.size()) {
+            throw std::runtime_error("Truncated tokenizer JSON");
+        }
+        if (json_[position_] == '"') {
+            String();
+        } else if (json_[position_] == '{') {
+            Object([this](const std::string&) { SkipValue(); return true; });
+        } else if (json_[position_] == '[') {
+            Array([this] { SkipValue(); });
+        } else {
+            while (position_ < json_.size() && json_[position_] != ',' &&
+                   json_[position_] != '}' && json_[position_] != ']') {
+                ++position_;
+            }
         }
     }
 
@@ -251,6 +320,104 @@ std::vector<Tokenizer::Merge> LoadMerges(const Model& model) {
     return merges;
 }
 
+struct AddedToken {
+    std::string content;
+    std::int32_t id = -1;
+    bool normalized = false;
+};
+
+// Tokens listed under added_tokens (control tokens such as <|im_end|>, and also
+// <think> or <tool_call>, which are not flagged "special") are matched whole.
+// Returns nothing if the list is absent. As in Hugging Face, tokens with
+// normalized=false are matched in the raw input first and tokens with
+// normalized=true (the default for tokens added with add_tokens()) in the
+// normalized text between them. lstrip, rstrip and single_word change what a
+// token matches; they are not supported and are an error naming the token
+// rather than a silent ID mismatch. Qwen3 sets none of them.
+std::vector<AddedToken> LoadAddedTokens(const Model& model) {
+    const auto json_bytes = model.LoadTensor<std::uint8_t>("tokenizer.json").data;
+    JsonCursor cursor(std::string_view(
+        reinterpret_cast<const char*>(json_bytes.data()), json_bytes.size()));
+
+    std::vector<AddedToken> added;
+    cursor.Object([&](const std::string& key) {
+        if (key != "added_tokens") {
+            cursor.SkipValue();
+            return true;
+        }
+        cursor.Array([&] {
+            AddedToken token;
+            std::vector<std::string> unsupported;
+            cursor.Object([&](const std::string& field) {
+                if (field == "content") {
+                    token.content = cursor.String();
+                } else if (field == "id") {
+                    token.id = cursor.Integer();
+                } else if (field == "normalized") {
+                    token.normalized = cursor.Boolean();
+                } else if (field == "lstrip" || field == "rstrip" || field == "single_word") {
+                    if (cursor.Boolean()) unsupported.push_back(field);
+                } else {
+                    cursor.SkipValue();
+                }
+                return true;
+            });
+            if (token.content.empty() || token.id < 0 ||
+                token.id >= model.GetConfig()->vocab_size) {
+                throw std::runtime_error("Invalid added token in tokenizer JSON");
+            }
+            if (!unsupported.empty()) {
+                throw std::runtime_error(
+                    "Unsupported option " + unsupported.front() + "=true on added token \"" +
+                    token.content + "\" in tokenizer JSON");
+            }
+            added.push_back(std::move(token));
+        });
+        return false;
+    });
+    return added;
+}
+
+void SortLongestFirst(std::vector<std::pair<std::string, std::int32_t>>& tokens) {
+    std::stable_sort(tokens.begin(), tokens.end(), [](const auto& a, const auto& b) {
+        return a.first.size() > b.first.size();
+    });
+}
+
+// Splits text at whole-token matches: leftmost first, and the longest at equal
+// offsets since tokens is sorted longest first. Calls on_text for each (possibly
+// empty) stretch between matches and on_token with the ID of each match.
+template <typename OnText, typename OnToken>
+void SplitOnTokens(std::string_view text,
+                   const std::vector<std::pair<std::string, std::int32_t>>& tokens,
+                   OnText on_text, OnToken on_token) {
+    // Next occurrence of each token at or after the last search start. Only
+    // occurrences that fall behind the current offset are searched again.
+    std::vector<std::size_t> next(tokens.size(), 0);
+    std::vector<bool> searched(tokens.size(), false);
+    for (std::size_t offset = 0; offset < text.size();) {
+        auto match_offset = std::string_view::npos;
+        const std::pair<std::string, std::int32_t>* match = nullptr;
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            if (!searched[i] || next[i] < offset) {
+                next[i] = text.find(tokens[i].first, offset);
+                searched[i] = true;
+            }
+            if (next[i] < match_offset) {
+                match_offset = next[i];
+                match = &tokens[i];
+            }
+        }
+        if (match == nullptr) {
+            on_text(text.substr(offset));
+            return;
+        }
+        on_text(text.substr(offset, match_offset - offset));
+        on_token(match->second);
+        offset = match_offset + match->first.size();
+    }
+}
+
 bool IsAsciiLetter(unsigned char value) {
     return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
 }
@@ -353,6 +520,15 @@ Tokenizer::Tokenizer(const Model& model)
     if (VocabSize() != static_cast<std::size_t>(model.GetConfig()->vocab_size)) {
         throw std::runtime_error("Tokenizer vocabulary size does not match model config");
     }
+    if (auto added = LoadAddedTokens(model); !added.empty()) {
+        special_tokens_.clear();
+        for (auto& token : added) {
+            (token.normalized ? normalized_tokens_ : special_tokens_)
+                .emplace_back(std::move(token.content), token.id);
+        }
+        SortLongestFirst(special_tokens_);
+        SortLongestFirst(normalized_tokens_);
+    }
 }
 
 Tokenizer::Tokenizer(std::vector<std::string> vocabulary, std::vector<Merge> merges)
@@ -375,9 +551,7 @@ void Tokenizer::Initialize(std::vector<Merge> merges) {
             special_tokens_.emplace_back(vocabulary_[id], static_cast<std::int32_t>(id));
         }
     }
-    std::sort(special_tokens_.begin(), special_tokens_.end(), [](const auto& a, const auto& b) {
-        return a.first.size() > b.first.size();
-    });
+    SortLongestFirst(special_tokens_);
     for (std::size_t rank = 0; rank < merges.size(); ++rank) {
         merge_ranks_.try_emplace(std::move(merges[rank]), rank);
     }
@@ -424,29 +598,22 @@ void Tokenizer::EncodePiece(std::string_view piece, std::vector<std::int32_t>& o
 }
 
 void Tokenizer::EncodeOrdinary(std::string_view text, std::vector<std::int32_t>& out) const {
-    for (const auto piece : PreTokenize(text)) EncodePiece(piece, out);
+    // Added tokens with normalized=true are matched in the text between the
+    // others. The pieces around them are pre-tokenized separately.
+    SplitOnTokens(
+        text, normalized_tokens_,
+        [&](std::string_view part) {
+            for (const auto piece : PreTokenize(part)) EncodePiece(piece, out);
+        },
+        [&](std::int32_t id) { out.push_back(id); });
 }
 
 std::vector<std::int32_t> Tokenizer::Encode(std::string_view text) const {
     std::vector<std::int32_t> result;
-    for (std::size_t offset = 0; offset < text.size();) {
-        auto special_offset = std::string_view::npos;
-        const std::pair<std::string, std::int32_t>* special = nullptr;
-        for (const auto& candidate : special_tokens_) {
-            const auto found = text.find(candidate.first, offset);
-            if (found < special_offset) {
-                special_offset = found;
-                special = &candidate;
-            }
-        }
-        if (special == nullptr) {
-            EncodeOrdinary(text.substr(offset), result);
-            break;
-        }
-        EncodeOrdinary(text.substr(offset, special_offset - offset), result);
-        result.push_back(special->second);
-        offset = special_offset + special->first.size();
-    }
+    SplitOnTokens(
+        text, special_tokens_,
+        [&](std::string_view part) { EncodeOrdinary(part, result); },
+        [&](std::int32_t id) { result.push_back(id); });
     return result;
 }
 
