@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,57 @@ DTYPE_ENUM = {
     torch.uint8: 4,
     torch.int32: 5,
 }
+
+
+def positive_finite(name: str, value) -> float:
+    """Return value as a float if it is a finite number above zero."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and greater than zero, got {value!r}")
+    return float(value)
+
+
+def check_full_rotary(parameters: dict, where: str) -> None:
+    """The engine rotates the whole head; partial rotary embeddings are not supported."""
+    factor = parameters.get("partial_rotary_factor")
+    if factor is None:
+        return
+    if isinstance(factor, bool) or not isinstance(factor, (int, float)) or factor != 1.0:
+        raise ValueError(
+            f"partial_rotary_factor {factor!r} in {where} is not supported; only 1.0 is"
+        )
+
+
+def read_rope_theta(config: dict) -> float:
+    """Return rope_theta from a flat config or Transformers v5 rope_parameters.
+
+    Only the default (unscaled) RoPE is supported. There is no fallback value:
+    a wrong theta silently produces wrong output.
+    """
+    thetas = []
+    if config.get("rope_theta") is not None:
+        thetas.append(positive_finite("rope_theta", config["rope_theta"]))
+    check_full_rotary(config, "config.json")
+    for key in ("rope_parameters", "rope_scaling"):
+        parameters = config.get(key)
+        if parameters is None:
+            continue
+        if not isinstance(parameters, dict):
+            raise ValueError(f"{key} must be an object, got {parameters!r}")
+        if any(isinstance(value, dict) for value in parameters.values()):
+            raise ValueError(f"Per-layer-type {key} is not supported")
+        rope_type = parameters.get("rope_type", parameters.get("type", "default"))
+        if rope_type != "default":
+            raise ValueError(f"Unsupported RoPE type in {key}: {rope_type}")
+        check_full_rotary(parameters, key)
+        if parameters.get("rope_theta") is not None:
+            thetas.append(positive_finite(f"{key}.rope_theta", parameters["rope_theta"]))
+    if not thetas:
+        raise ValueError("config.json has no rope_theta, at the top level or in rope_parameters")
+    if len(set(thetas)) > 1:
+        raise ValueError(f"config.json has conflicting rope_theta values: {thetas}")
+    return thetas[0]
 
 
 @dataclass(frozen=True)
@@ -81,8 +133,7 @@ class Metadata:
             raise ValueError("attention_bias=true is not supported by this converter")
         if config.get("hidden_act") != "silu":
             raise ValueError(f"Expected Qwen3 hidden_act=silu, got {config.get('hidden_act')}")
-        if config.get("rope_scaling") is not None:
-            raise ValueError("rope_scaling is not supported yet")
+        rope_theta = read_rope_theta(config)
 
         head_dim = int(config.get("head_dim", config["hidden_size"] // config["num_attention_heads"]))
         return cls(
@@ -98,7 +149,7 @@ class Metadata:
             max_seq_len=int(config["max_position_embeddings"]),
             bos_token_id=int(config["bos_token_id"]),
             eos_token_id=int(config["eos_token_id"]),
-            rope_theta=float(config.get("rope_theta", 10000.0)),
+            rope_theta=rope_theta,
             rotary_dim=head_dim,
             norm_eps=float(config["rms_norm_eps"]),
             act_type=str(config["hidden_act"]),

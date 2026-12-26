@@ -88,6 +88,16 @@ if(BUILD_TESTING)
         COMMAND qwen3_validation_tests
                 "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
 
+    # convert.py's config handling. Standard library only.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME qwen3_convert_tests
+            COMMAND Python3::Interpreter -B
+                    "${PROJECT_SOURCE_DIR}/tests/test_convert.py")
+    else()
+        message(STATUS "Python 3 not found; convert.py tests are not registered")
+    endif()
+
     # Model-level parity against committed reference logits. The CUDA entry is
     # always registered so that a run without CUDA shows up as skipped.
     add_executable(qwen3_parity_tests tests/test_parity.cpp)

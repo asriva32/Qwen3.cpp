@@ -34,5 +34,4 @@ A missing GPU or CUDA build reports the CUDA test as skipped. Set
 ## Not covered
 
 Untied output weights, sampling with temperature above zero, the tokenizer,
-`convert.py`'s handling of nested `rope_parameters`, and accuracy on real Qwen3
-weights.
+`convert.py`, and accuracy on real Qwen3 weights.
