@@ -28,12 +28,12 @@ constexpr int kSkipped = 77;
 
 // Largest allowed |actual - expected| for any single logit (logits here reach a
 // magnitude of about 3). The reference already rounds K/V to BF16 like the
-// engine, so what remains is f32 summation order and libm differences, measured
-// at about 3e-6 on CPU. The margin up to 1e-3 is for CUDA, where reductions run
-// in a different order and can round a cached BF16 value the other way. It is
-// still about 10x below the error from caching in the wrong precision. See
+// engine, so what remains is f32 summation order and libm differences. Measured
+// maximum errors for prompts of 1, 128 and 129 tokens: CPU 8.9e-7, 2.8e-6,
+// 2.9e-6; CUDA 9.5e-7, 1.9e-6, 1.6e-6. 1e-4 leaves a margin of over 30x and is
+// about 140x below the 0.014 error from caching in the wrong precision. See
 // tests/parity/README.md.
-constexpr float kTolerance = 1e-3f;
+constexpr float kTolerance = 1e-4f;
 
 struct Step {
     std::int32_t token = 0;

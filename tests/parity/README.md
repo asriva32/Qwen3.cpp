@@ -13,8 +13,16 @@ Python or downloads are needed.
 
 The reference is Transformers in f32 over the same BF16 weights, with one change:
 K and V are rounded to BF16 before attention, matching the engine's KV cache.
-Measured CPU error on the reference cases is about 3e-6, and the tolerance is
-1e-3. Against an unmodified f32 cache the error is about 0.014.
+Against an unmodified f32 cache the error is about 0.014. The tolerance is 1e-4
+on both devices. Measured maximum logit error:
+
+| Case | CPU | CUDA |
+| --- | --- | --- |
+| `prompt_1` | 8.94e-07 | 9.54e-07 |
+| `prompt_128` | 2.80e-06 | 1.91e-06 |
+| `prompt_129` | 2.86e-06 | 1.61e-06 |
+
+CPU with GCC 15.2 here; CUDA on Arnav's WSL2 GPU machine.
 
 ## Context length
 
