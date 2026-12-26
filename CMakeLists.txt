@@ -82,6 +82,25 @@ if(BUILD_TESTING)
     target_link_libraries(qwen3_tests PRIVATE qwen3_core)
     add_test(NAME qwen3_tests COMMAND qwen3_tests)
 
+    # Model-level parity against committed reference logits. The CUDA entry is
+    # always registered so that a run without CUDA shows up as skipped.
+    add_executable(qwen3_parity_tests tests/test_parity.cpp)
+    target_link_libraries(qwen3_parity_tests PRIVATE qwen3_core)
+    if(QWEN3_ENABLE_CUDA)
+        target_sources(qwen3_parity_tests PRIVATE tests/cuda_device_count.cu)
+        set_target_properties(qwen3_parity_tests PROPERTIES
+            CUDA_STANDARD 23
+            CUDA_STANDARD_REQUIRED ON
+        )
+    endif()
+    foreach(device cpu cuda)
+        add_test(NAME qwen3_parity_${device}
+            COMMAND qwen3_parity_tests ${device}
+                    "${PROJECT_SOURCE_DIR}/tests/parity")
+        set_tests_properties(qwen3_parity_${device}
+            PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+
     if(QWEN3_ENABLE_CUDA)
         add_executable(qwen3_kernel_tests tests/test_kernels.cu)
         set_target_properties(qwen3_kernel_tests PROPERTIES

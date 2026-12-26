@@ -37,6 +37,16 @@ auto Model::GetConfig() const noexcept -> const Config* {
     return inference_config_.get();
 }
 
+auto Model::CopyLogits() const -> std::vector<float> {
+    std::vector<float> logits(inference_config_->vocab_size);
+    if (device == Device::GPU) {
+        download_cuda(logits.data(), logits_, logits.size() * sizeof(float));
+    } else {
+        std::copy_n(logits_, logits.size(), logits.data());
+    }
+    return logits;
+}
+
 auto Model::GetTensorIndex() const noexcept
     -> const std::unordered_map<std::string, TensorInfo>& {
     return tensors_;
