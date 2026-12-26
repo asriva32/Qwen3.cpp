@@ -142,10 +142,10 @@ if(BUILD_TESTING)
                     "${PROJECT_SOURCE_DIR}/tests/tokenizer/${corpus}.qwen3model"
                     "${PROJECT_SOURCE_DIR}/tests/tokenizer/${corpus}.txt")
     endforeach()
-    add_test(NAME qwen3_tokenizer_unsupported_options
-        COMMAND qwen3_tokenizer_tests --unsupported-options
+    add_test(NAME qwen3_tokenizer_token_options
+        COMMAND qwen3_tokenizer_tests --token-options
                 "${PROJECT_SOURCE_DIR}/tests/tokenizer/normalized_tokens.qwen3model"
-                "${CMAKE_CURRENT_BINARY_DIR}/unsupported_option.qwen3model")
+                "${CMAKE_CURRENT_BINARY_DIR}/token_option.qwen3model")
 
     add_test(NAME qwen3_cli_context_limit
         COMMAND ${CMAKE_COMMAND} -DQWEN3=$<TARGET_FILE:qwen3>

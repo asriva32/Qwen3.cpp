@@ -4,8 +4,10 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "model.h"
 #include "layers.h"
@@ -170,11 +172,30 @@ void TestTemperatureSampler() {
     }
 }
 
+// Byte-level BPE in tokenizer.json form: vocabulary keys use the GPT-2 byte
+// alphabet ("\u0120" is the space byte).
+constexpr std::string_view kTinyTokenizerJson = R"({
+  "version": "1.0",
+  "added_tokens": [{"id": 6, "content": "<|special|>", "single_word": false,
+                    "lstrip": false, "rstrip": false, "normalized": false,
+                    "special": true}],
+  "normalizer": null,
+  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
+                    "trim_offsets": false, "use_regex": true},
+  "post_processor": null,
+  "decoder": {"type": "ByteLevel", "add_prefix_space": false,
+              "trim_offsets": false, "use_regex": true},
+  "model": {"type": "BPE", "dropout": null, "unk_token": null,
+            "continuing_subword_prefix": null, "end_of_word_suffix": null,
+            "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+            "vocab": {"a": 0, "b": 1, "c": 2, "bc": 3, "abc": 4, "\u0120": 5},
+            "merges": [["b", "c"], ["a", "bc"]]}
+})";
+
+const std::vector<std::string> kTinyVocabulary{"a", "b", "c", "bc", "abc", " ", "<|special|>"};
+
 void TestTokenizer() {
-    const Tokenizer tokenizer(
-        {"a", "b", "c", "bc", "abc", " ", "<|special|>"},
-        {{"b", "c"}, {"a", "bc"}}
-    );
+    const Tokenizer tokenizer(kTinyVocabulary, kTinyTokenizerJson);
     const auto encoded = tokenizer.Encode("abc a<|special|>");
     const std::vector<std::int32_t> expected{4, 5, 0, 6};
     if (encoded != expected) {
@@ -183,9 +204,69 @@ void TestTokenizer() {
     if (tokenizer.Decode(encoded) != "abc a<|special|>") {
         throw std::runtime_error("tokenizer round trip failed");
     }
+    if (!tokenizer.Encode("").empty()) {
+        throw std::runtime_error("empty text did not encode to no tokens");
+    }
     if (FormatChatPrompt("Hello") !=
         "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n") {
         throw std::runtime_error("chat prompt formatting failed");
+    }
+}
+
+// Truncation and padding saved in a tokenizer.json must not change the
+// prompt: Encode returns exactly the IDs of the same tokenizer without them.
+void TestTokenizerIgnoresTruncationAndPadding() {
+    const std::string json(kTinyTokenizerJson);
+    const auto with = [&](std::string_view settings) {
+        const std::string version = R"("version": "1.0",)";
+        auto patched = json;
+        patched.insert(patched.find(version) + version.size(), settings);
+        return patched;
+    };
+    const std::string text = "abc a<|special|> abc abc";
+    const auto expected = Tokenizer(kTinyVocabulary, json).Encode(text);
+    if (expected.size() != 8) {
+        throw std::runtime_error("unexpected token count for the truncation test");
+    }
+
+    const Tokenizer truncating(kTinyVocabulary, with(R"(
+  "truncation": {"direction": "Right", "max_length": 3, "strategy": "LongestFirst",
+                 "stride": 0},)"));
+    if (truncating.Encode(text) != expected) {
+        throw std::runtime_error("tokenizer.json truncation shortened the prompt");
+    }
+
+    const Tokenizer padding(kTinyVocabulary, with(R"(
+  "padding": {"strategy": {"Fixed": 16}, "direction": "Right",
+              "pad_to_multiple_of": null, "pad_id": 6, "pad_type_id": 0,
+              "pad_token": "<|special|>"},)"));
+    if (padding.Encode(text) != expected) {
+        throw std::runtime_error("tokenizer.json padding added pad tokens to the prompt");
+    }
+}
+
+// Bad input reaches the Rust library; it must come back as a C++ exception
+// rather than abort the process.
+void TestTokenizerErrors() {
+    const std::string bad_json[] = {"", "{", "not json", "{}", "[1, 2]",
+                                    R"({"model": {"type": "BPE"}})", "{\"\xff\": 1}"};
+    for (const auto& json : bad_json) {
+        try {
+            const Tokenizer tokenizer(kTinyVocabulary, json);
+            throw std::logic_error("malformed tokenizer JSON was accepted: " + json);
+        } catch (const std::runtime_error&) {
+        }
+    }
+
+    const Tokenizer tokenizer(kTinyVocabulary, kTinyTokenizerJson);
+    for (const std::string text :
+         {std::string("\xff"), std::string("a\xc3"), std::string("\xed\xa0\x80"),
+          std::string("a\0\xfe", 3)}) {
+        try {
+            (void)tokenizer.Encode(text);
+            throw std::logic_error("invalid UTF-8 was accepted");
+        } catch (const std::runtime_error&) {
+        }
     }
 }
 
@@ -201,6 +282,8 @@ int main() {
         TestGreedySampler();
         TestTemperatureSampler();
         TestTokenizer();
+        TestTokenizerErrors();
+        TestTokenizerIgnoresTruncationAndPadding();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

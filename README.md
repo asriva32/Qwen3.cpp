@@ -58,8 +58,9 @@ binary may then require CPU features unavailable on other machines.
 
 ## Run inference
 
-The native interface includes a byte-level BPE tokenizer and applies Qwen's
-chat template by default:
+Prompts are encoded by the Hugging Face tokenizers library from the
+tokenizer.json stored in the model file, and Qwen's chat template is applied
+by default:
 
 ```sh
 ./build/cmake/qwen3 \
