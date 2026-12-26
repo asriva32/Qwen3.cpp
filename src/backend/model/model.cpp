@@ -362,7 +362,11 @@ auto Model::Generate(
     }
     const auto& config = GetInferenceConfig();
     if (prompt_tokens.size() > static_cast<size_t>(config.max_seq_len)) {
-        throw std::out_of_range("Prompt exceeds maximum context length");
+        throw std::out_of_range(
+            "Prompt of " + std::to_string(prompt_tokens.size()) +
+            " tokens exceeds the context length of " +
+            std::to_string(config.max_seq_len) + " tokens; use a larger --context-length"
+        );
     }
     // Reject the whole prompt before any chunk runs.
     for (const auto token : prompt_tokens) {
@@ -431,6 +435,15 @@ auto Model::Generate(
         }
         if (result.tokens.size() == max_generated_tokens) {
             break;
+        }
+        // The sampled token needs a cache slot at pos. There is none past the
+        // context length, so stop instead of overwriting the cache.
+        if (pos >= config.max_seq_len) {
+            throw std::out_of_range(
+                "Generation reached the context length of " +
+                std::to_string(config.max_seq_len) +
+                " tokens; use a larger --context-length"
+            );
         }
         if (device == Device::CPU) {
             ForwardTokenCPU(token, pos++, state);    

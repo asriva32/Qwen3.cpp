@@ -3,11 +3,6 @@
 
     pip install torch==2.16.0 transformers==5.27.1 safetensors
     python tests/parity/generate_fixture.py
-    cmake --build BUILD_DIR --target qwen3_parity_tests
-    BUILD_DIR/qwen3_parity_tests record-wraparound tests/parity
-
-The last command re-records the wraparound characterization from the current
-CPU engine; only do that when a change in that behavior is intended.
 """
 
 import json

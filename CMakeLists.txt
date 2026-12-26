@@ -102,6 +102,11 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/tokenizer/normalized_tokens.qwen3model"
                 "${CMAKE_CURRENT_BINARY_DIR}/unsupported_option.qwen3model")
 
+    add_test(NAME qwen3_cli_context_limit
+        COMMAND ${CMAKE_COMMAND} -DQWEN3=$<TARGET_FILE:qwen3>
+                -DMODEL=${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model
+                -P ${PROJECT_SOURCE_DIR}/tests/cli_context_limit.cmake)
+
     # convert.py's config handling. Standard library only.
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)

@@ -7,8 +7,7 @@ Python or downloads are needed.
 | --- | --- |
 | `tiny.qwen3model` | Random 2-layer Qwen3 (width 40, 97 tokens), written by `convert.py` |
 | `reference_logits.txt` | Hugging Face Transformers logits for prompts of 1, 128 and 129 tokens, prefill plus 5 decode steps |
-| `wraparound_cpu_logits.txt` | Characterization of the engine's own CPU output past the context length |
-| `generate_fixture.py` | Regenerates the first two |
+| `generate_fixture.py` | Regenerates both |
 
 ## Reference and tolerance
 
@@ -17,14 +16,16 @@ K and V are rounded to BF16 before attention, matching the engine's KV cache.
 Measured CPU error on the reference cases is about 3e-6, and the tolerance is
 1e-3. Against an unmodified f32 cache the error is about 0.014.
 
-## Wraparound case
+## Context length
 
-Transformers has no equivalent of the engine's sink-token ring buffer. The third
-file records what the CPU engine does today (context 16, prompt 12, 20 generated
-tokens). CUDA is compared with that CPU output. It detects changes; it does not
-show the behavior is correct. Sink keys are re-rotated and re-rounded to BF16 on
-every step, which drifts from the exact rotation. A fix for that is expected to
-change this file.
+Generation stops with `std::out_of_range` before a forward pass would run at a
+position at or past the context length. The test checks, on each device, that a
+prompt of P tokens in a context of C returns exactly C - P + 1 tokens (the last
+sampled token needs no forward pass) with the same logits as a run with a larger
+context, and that asking for one more token fails after those C - P + 1 tokens.
+It covers a 12-token prompt in a context of 16, a prompt that fills the context,
+and a 129-token prompt (two prefill chunks) in a context of 130. A prompt longer
+than the context fails up front, before any token.
 
 ## On a GPU machine
 

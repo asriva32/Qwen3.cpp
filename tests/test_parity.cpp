@@ -2,22 +2,18 @@
 // the full logit vector after prefill and after every decode step.
 //
 // Usage: qwen3_parity_tests (cpu|cuda) FIXTURE_DIR
-//        qwen3_parity_tests record-wraparound FIXTURE_DIR
 //
-// reference_logits.txt comes from Hugging Face Transformers.
-// wraparound_cpu_logits.txt is a CHARACTERIZATION of this engine's own CPU
-// output past the context length, where Transformers has no equivalent. It pins
-// current behavior (CPU against itself, CUDA against CPU). It does not show that
-// the behavior is correct.
+// reference_logits.txt comes from Hugging Face Transformers. The same binary
+// also checks that generation stops with an error at the context length.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "model.h"
@@ -139,27 +135,94 @@ bool Check(const Case& c, const std::vector<Step>& actual) {
     return failure.empty();
 }
 
-void RecordWraparound(const std::string& fixture) {
-    // Context of 16, prompt of 12, 20 generated tokens: the last 15 forward
-    // passes are past the context length.
-    Case c;
-    c.name = "wraparound_characterization";
-    c.context_length = 16;
-    for (int i = 0; i < 12; ++i) c.prompt.push_back((i * 37 + 11) % 97);
-    c.steps.resize(20);
-    const auto steps = Run(fixture, c, Device::CPU);
+std::vector<std::int32_t> OverflowPrompt(int length) {
+    std::vector<std::int32_t> prompt;
+    for (int i = 0; i < length; ++i) prompt.push_back((i * 37 + 11) % 97);
+    return prompt;
+}
 
-    std::ofstream out(fixture + "/wraparound_cpu_logits.txt");
-    out << "case " << c.name << ' ' << c.context_length << ' ' << c.prompt.size()
-        << ' ' << steps.size() << ' ' << steps.front().logits.size() << '\n';
-    for (std::size_t i = 0; i < c.prompt.size(); ++i) {
-        out << (i ? " " : "") << c.prompt[i];
+// A prompt of P tokens in a context of C leaves room for C - P forward passes,
+// so C - P + 1 tokens: the last sampled token needs none. That exact fit must
+// succeed and match a run with room to spare; one token more must fail with
+// std::out_of_range after the first C - P + 1 tokens.
+bool CheckContextLimit(const std::string& fixture, int context_length,
+                       int prompt_length, Device device) {
+    const std::string name = "context_" + std::to_string(context_length) +
+        "_prompt_" + std::to_string(prompt_length);
+    const auto fit = static_cast<std::size_t>(context_length - prompt_length + 1);
+
+    Case roomy;
+    roomy.name = name + "_exact_fit";
+    roomy.context_length = 256;
+    roomy.prompt = OverflowPrompt(prompt_length);
+    roomy.steps.resize(fit);
+    roomy.steps = Run(fixture, roomy, device);
+
+    Case exact = roomy;
+    exact.context_length = context_length;
+    std::vector<Step> actual;
+    try {
+        actual = Run(fixture, exact, device);
+    } catch (const std::exception& error) {
+        std::cout << "FAIL " << exact.name << ": " << error.what() << '\n';
+        return false;
     }
-    out << '\n' << std::setprecision(9);
-    for (const auto& step : steps) {
-        out << step.token;
-        for (const float value : step.logits) out << ' ' << value;
-        out << '\n';
+    if (!Check(exact, actual)) return false;
+
+    const std::string past = name + "_one_past";
+    Model model(fixture + "/tiny.qwen3model", context_length, device);
+    std::size_t generated = 0;
+    try {
+        model.Generate(exact.prompt, fit + 1, /*stop_on_eos=*/false,
+                       /*temperature=*/0.0f, /*seed=*/1,
+                       [&](std::int32_t) { ++generated; });
+        std::cout << "FAIL " << past << ": generated " << generated
+                  << " tokens without an error\n";
+        return false;
+    } catch (const std::out_of_range& error) {
+        const std::string message = error.what();
+        const std::string expected =
+            "context length of " + std::to_string(context_length) + " tokens";
+        if (message.find(expected) == std::string::npos ||
+            message.find("--context-length") == std::string::npos) {
+            std::cout << "FAIL " << past << ": wrong message: " << message << '\n';
+            return false;
+        }
+        if (generated != fit) {
+            std::cout << "FAIL " << past << ": error after " << generated
+                      << " tokens, expected " << fit << '\n';
+            return false;
+        }
+        std::cout << "ok   " << past << ": " << message << '\n';
+        return true;
+    }
+}
+
+// A prompt longer than the context fails up front, before any token, with a
+// message naming both lengths and --context-length.
+bool CheckPromptTooLong(const std::string& fixture, int context_length, Device device) {
+    const std::string name = "context_" + std::to_string(context_length) + "_prompt_" +
+        std::to_string(context_length + 1) + "_too_long";
+    Model model(fixture + "/tiny.qwen3model", context_length, device);
+    std::size_t generated = 0;
+    try {
+        model.Generate(OverflowPrompt(context_length + 1), 1, /*stop_on_eos=*/false,
+                       /*temperature=*/0.0f, /*seed=*/1,
+                       [&](std::int32_t) { ++generated; });
+        std::cout << "FAIL " << name << ": no error\n";
+        return false;
+    } catch (const std::out_of_range& error) {
+        const std::string message = error.what();
+        const std::string expected = "Prompt of " + std::to_string(context_length + 1) +
+            " tokens exceeds the context length of " + std::to_string(context_length) +
+            " tokens; use a larger --context-length";
+        if (message != expected || generated != 0) {
+            std::cout << "FAIL " << name << ": " << message << " (after " << generated
+                      << " tokens)\n";
+            return false;
+        }
+        std::cout << "ok   " << name << ": " << message << '\n';
+        return true;
     }
 }
 
@@ -167,16 +230,12 @@ void RecordWraparound(const std::string& fixture) {
 
 int main(int argc, char** argv) {
     if (argc != 3) {
-        std::cerr << "usage: qwen3_parity_tests (cpu|cuda|record-wraparound) DIR\n";
+        std::cerr << "usage: qwen3_parity_tests (cpu|cuda) DIR\n";
         return 2;
     }
     const std::string mode = argv[1];
     const std::string fixture = argv[2];
     try {
-        if (mode == "record-wraparound") {
-            RecordWraparound(fixture);
-            return 0;
-        }
         if (mode != "cpu" && mode != "cuda") {
             throw std::invalid_argument("Unknown mode: " + mode);
         }
@@ -198,14 +257,18 @@ int main(int argc, char** argv) {
             device = Device::GPU;
         }
 
-        auto cases = ReadCases(fixture + "/reference_logits.txt");
-        for (auto& c : ReadCases(fixture + "/wraparound_cpu_logits.txt")) {
-            cases.push_back(std::move(c));
-        }
+        const auto cases = ReadCases(fixture + "/reference_logits.txt");
         bool passed = true;
         for (const auto& c : cases) {
             passed &= Check(c, Run(fixture, c, device));
         }
+        // Context and prompt lengths: decode only, a prompt that fills the
+        // context, and a prompt in two prefill chunks.
+        for (const auto [context_length, prompt_length] :
+             {std::pair{16, 12}, std::pair{16, 16}, std::pair{130, 129}}) {
+            passed &= CheckContextLimit(fixture, context_length, prompt_length, device);
+        }
+        passed &= CheckPromptTooLong(fixture, 16, device);
         std::cout << (passed ? "PASSED " : "FAILED ") << mode << " parity\n";
         return passed ? 0 : 1;
     } catch (const std::exception& error) {
