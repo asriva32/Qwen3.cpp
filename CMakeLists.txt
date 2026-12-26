@@ -91,7 +91,7 @@ if(BUILD_TESTING)
     # Token IDs compared with the Hugging Face tokenizer on a committed corpus.
     add_executable(qwen3_tokenizer_tests tests/test_tokenizer.cpp)
     target_link_libraries(qwen3_tokenizer_tests PRIVATE qwen3_core)
-    foreach(corpus added_tokens normalized_tokens)
+    foreach(corpus added_tokens normalized_tokens unicode normalized_unicode)
         add_test(NAME qwen3_tokenizer_${corpus}
             COMMAND qwen3_tokenizer_tests
                     "${PROJECT_SOURCE_DIR}/tests/tokenizer/${corpus}.qwen3model"

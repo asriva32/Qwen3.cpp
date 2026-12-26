@@ -98,6 +98,17 @@ int main(int argc, char** argv) {
             std::cout << '\n';
         }
         std::cout << cases - failures << " of " << cases << " cases match\n";
+
+        // Bytes that are not UTF-8 never reach the reference tokenizer; they
+        // must still encode without error and decode back unchanged.
+        for (const std::string text : {"\xff", "a\xc3", "\xc3(x", "\xe2\x82 \xed\xa0\x80",
+                                       "\xf4\x90\x80\x80'\x80", "\xc0\xaf\xf0\x9f\x98"}) {
+            const auto ids = tokenizer.Encode(text);
+            if (tokenizer.Decode(ids) != text) {
+                std::cout << "FAIL: invalid UTF-8 does not round-trip\n";
+                ++failures;
+            }
+        }
         return cases > 0 && failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

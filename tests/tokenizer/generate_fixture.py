@@ -56,10 +56,53 @@ NORMALIZED_TOKEN_CORPUS = [
     "<custom<custom>>",
 ]
 
+UNICODE_CORPUS = [
+    "café",
+    "cafe\u0301",  # decomposed: NFC composes it
+    "Cafe\u0301 au lait, naïve résumé coöperate",
+    "²½ Ⅻ",
+    "x²+y³ = z½, Ⅻ ⅻ ① ⑳",
+    "٣٤ ४२ ໓ 12345 3.14159 1,000,000",
+    "中文测试，你好！日本語のテキスト。カタカナ",
+    "한국어 텍스트 \u1100\u1161\u11a8 \uac00\u11a8",  # Hangul composition
+    "😀 👍🏽 👨\u200d👩\u200d👧 🇺🇸",
+    "مرحبا بالعالم ١٢٣",
+    "Привет, мир! Ελληνικά ไทย",
+    "a\u00a0b\u3000c\u2003d\u2028e\u0085f\u200bg\ufeffh",
+    "  \u00a0 x \u3000\u3000中\u00a0\u00a0",
+    "tab\tsep\x0bvt\x0cff\r\nline\n\n\u3000\n x",
+    "don't I'M they'RE we'll 'ſ 'ſt",  # U+017F folds to s
+    "e\u0301\u0327 \u1e0b\u0323 q\u0323\u0307 x\u0300\u0301\u0302",  # reordering
+    "Å Å Ω fi ﬁ \u0958 \u0915\u093c",  # singletons, exclusions
+    "𝐀𝐁𝐂 𝟙𝟚 \U00010400\U00010428 ⓐⓑ ⒜ 々〆",
+    "«» “quoted” — – • ¿¡ €100 £5 ₹9",
+    # NFC follows Unicode 9.0 as Hugging Face does: U+1E2EE (Unicode 12) is
+    # not reordered against U+0333.
+    "O\U0001e2ee\U0001e00a\u0333",
+    "<think>Cafe\u0301²</think>",
+]
+
+# Added tokens with normalized=true are matched after NFC, against their own
+# NFC form: "cafe\u0301!" is stored decomposed and matches "café!".
+NORMALIZED_UNICODE_TOKENS = ["café", "cafe\u0301!", "\u212b", "x\u0327\u0301"]
+
+NORMALIZED_UNICODE_CORPUS = [
+    "café",
+    "cafe\u0301",
+    "café!",
+    "cafe\u0301!",
+    "xcafe\u0301y café! cafe",
+    "\u212b \u00c5 A\u030a",
+    "x\u0327\u0301 x\u0301\u0327 x\u0327",
+    "<think>cafe\u0301</think>",
+]
+
 # name: (corpus, tokens added on top of the Qwen3 tokenizer)
 CORPORA = {
     "added_tokens": (ADDED_TOKEN_CORPUS, []),
     "normalized_tokens": (NORMALIZED_TOKEN_CORPUS, NORMALIZED_TOKENS),
+    "unicode": (UNICODE_CORPUS, []),
+    "normalized_unicode": (NORMALIZED_UNICODE_CORPUS, NORMALIZED_UNICODE_TOKENS),
 }
 
 

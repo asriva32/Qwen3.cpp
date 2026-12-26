@@ -418,96 +418,304 @@ void SplitOnTokens(std::string_view text,
     }
 }
 
-bool IsAsciiLetter(unsigned char value) {
-    return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
+// Character classes of the pre-tokenizer regex: \p{L}, \p{N} and \s.
+enum class CharClass : std::uint8_t { kOther, kLetter, kNumber, kSpace };
+
+#include "unicode_tables.inc"
+
+// Bytes that are not valid UTF-8 cannot reach the Hugging Face tokenizer (it
+// takes Rust strings). Here each such byte becomes one unit of its own, outside
+// the Unicode range: it is left unchanged by NFC and counts as punctuation.
+constexpr std::uint32_t kInvalidByte = 0x110000;
+
+std::uint32_t DecodeUtf8(std::string_view text, std::size_t& offset) {
+    const auto first = static_cast<std::uint8_t>(text[offset]);
+    if (first < 0x80) {
+        ++offset;
+        return first;
+    }
+    int length = 0;
+    std::uint32_t code_point = 0;
+    std::uint32_t minimum = 0;
+    if (first >= 0xc2 && first <= 0xdf) {
+        length = 2;
+        code_point = first & 0x1f;
+        minimum = 0x80;
+    } else if ((first & 0xf0) == 0xe0) {
+        length = 3;
+        code_point = first & 0x0f;
+        minimum = 0x800;
+    } else if (first >= 0xf0 && first <= 0xf4) {
+        length = 4;
+        code_point = first & 0x07;
+        minimum = 0x10000;
+    }
+    if (length == 0 || offset + length > text.size()) {
+        ++offset;
+        return kInvalidByte + first;
+    }
+    for (int i = 1; i < length; ++i) {
+        const auto byte = static_cast<std::uint8_t>(text[offset + i]);
+        if ((byte & 0xc0) != 0x80) {
+            ++offset;
+            return kInvalidByte + first;
+        }
+        code_point = (code_point << 6) | (byte & 0x3f);
+    }
+    if (code_point < minimum || code_point > 0x10ffff ||
+        (code_point >= 0xd800 && code_point <= 0xdfff)) {
+        ++offset;
+        return kInvalidByte + first;
+    }
+    offset += length;
+    return code_point;
 }
 
-bool IsLetter(unsigned char value) {
-    return IsAsciiLetter(value) || value >= 0x80;
+void AppendUtf8(std::string& output, std::uint32_t code_point) {
+    if (code_point >= kInvalidByte) {
+        output.push_back(static_cast<char>(code_point - kInvalidByte));
+    } else if (code_point <= 0x7f) {
+        output.push_back(static_cast<char>(code_point));
+    } else if (code_point <= 0x7ff) {
+        output.push_back(static_cast<char>(0xc0 | (code_point >> 6)));
+        output.push_back(static_cast<char>(0x80 | (code_point & 0x3f)));
+    } else if (code_point <= 0xffff) {
+        output.push_back(static_cast<char>(0xe0 | (code_point >> 12)));
+        output.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3f)));
+        output.push_back(static_cast<char>(0x80 | (code_point & 0x3f)));
+    } else {
+        output.push_back(static_cast<char>(0xf0 | (code_point >> 18)));
+        output.push_back(static_cast<char>(0x80 | ((code_point >> 12) & 0x3f)));
+        output.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3f)));
+        output.push_back(static_cast<char>(0x80 | (code_point & 0x3f)));
+    }
 }
 
-bool IsNumber(unsigned char value) {
-    return value >= '0' && value <= '9';
+// Finds the entry of a table sorted by first whose [first, last] holds
+// code_point.
+template <typename Range, std::size_t N>
+const Range* FindRange(const std::array<Range, N>& table, std::uint32_t code_point) {
+    const auto it = std::upper_bound(
+        table.begin(), table.end(), code_point,
+        [](std::uint32_t value, const Range& range) { return value < range.first; });
+    if (it == table.begin()) return nullptr;
+    const auto& range = *std::prev(it);
+    return code_point <= range.last ? &range : nullptr;
 }
 
-bool IsNewline(unsigned char value) {
-    return value == '\r' || value == '\n';
+CharClass Classify(std::uint32_t code_point) {
+    if (code_point < 0x80) {
+        if ((code_point >= 'a' && code_point <= 'z') || (code_point >= 'A' && code_point <= 'Z')) {
+            return CharClass::kLetter;
+        }
+        if (code_point >= '0' && code_point <= '9') return CharClass::kNumber;
+        if (code_point == ' ' || (code_point >= '\t' && code_point <= '\r')) {
+            return CharClass::kSpace;
+        }
+        return CharClass::kOther;
+    }
+    const auto* range = FindRange(kClassRanges, code_point);
+    return range == nullptr ? CharClass::kOther : range->value;
 }
 
-bool IsSpace(unsigned char value) {
-    return std::isspace(value) != 0;
+// -- NFC (Unicode Standard Annex #15) --
+
+constexpr std::uint32_t kHangulSBase = 0xac00;
+constexpr std::uint32_t kHangulLBase = 0x1100;
+constexpr std::uint32_t kHangulVBase = 0x1161;
+constexpr std::uint32_t kHangulTBase = 0x11a7;
+constexpr std::uint32_t kHangulLCount = 19;
+constexpr std::uint32_t kHangulVCount = 21;
+constexpr std::uint32_t kHangulTCount = 28;
+constexpr std::uint32_t kHangulNCount = kHangulVCount * kHangulTCount;
+constexpr std::uint32_t kHangulSCount = kHangulLCount * kHangulNCount;
+
+std::uint8_t CombiningClass(std::uint32_t code_point) {
+    if (code_point < 0x300) return 0;
+    const auto* range = FindRange(kCombiningRanges, code_point);
+    return range == nullptr ? 0 : range->value;
 }
 
-bool IsPunctuation(unsigned char value) {
-    return !IsSpace(value) && !IsLetter(value) && !IsNumber(value);
+void Decompose(std::uint32_t code_point, std::vector<std::uint32_t>& out) {
+    if (code_point >= kHangulSBase && code_point < kHangulSBase + kHangulSCount) {
+        const auto index = code_point - kHangulSBase;
+        out.push_back(kHangulLBase + index / kHangulNCount);
+        out.push_back(kHangulVBase + (index % kHangulNCount) / kHangulTCount);
+        if (index % kHangulTCount != 0) out.push_back(kHangulTBase + index % kHangulTCount);
+        return;
+    }
+    const auto it = std::lower_bound(
+        kDecompositions.begin(), kDecompositions.end(), code_point,
+        [](const Decomposition& entry, std::uint32_t value) { return entry.code_point < value; });
+    if (code_point < 0xc0 || it == kDecompositions.end() || it->code_point != code_point) {
+        out.push_back(code_point);
+        return;
+    }
+    Decompose(it->first, out);
+    if (it->second != 0) Decompose(it->second, out);
 }
 
-std::size_t ContractionLength(std::string_view text, std::size_t offset) {
-    static constexpr std::array contractions{"'s", "'t", "'re", "'ve", "'m", "'ll", "'d"};
-    for (const std::string_view contraction : contractions) {
-        if (offset + contraction.size() > text.size()) continue;
-        auto matches = true;
-        for (std::size_t i = 0; i < contraction.size(); ++i) {
-            const auto actual = static_cast<unsigned char>(text[offset + i]);
-            const auto expected = static_cast<unsigned char>(contraction[i]);
-            if (std::tolower(actual) != std::tolower(expected)) {
-                matches = false;
-                break;
+// The primary composite of first and second, or 0 if there is none.
+std::uint32_t Compose(std::uint32_t first, std::uint32_t second) {
+    if (first >= kHangulLBase && first < kHangulLBase + kHangulLCount &&
+        second >= kHangulVBase && second < kHangulVBase + kHangulVCount) {
+        return kHangulSBase +
+               ((first - kHangulLBase) * kHangulVCount + (second - kHangulVBase)) * kHangulTCount;
+    }
+    if (first >= kHangulSBase && first < kHangulSBase + kHangulSCount &&
+        (first - kHangulSBase) % kHangulTCount == 0 &&
+        second > kHangulTBase && second < kHangulTBase + kHangulTCount) {
+        return first + (second - kHangulTBase);
+    }
+    const auto it = std::lower_bound(
+        kCompositions.begin(), kCompositions.end(), std::pair{first, second},
+        [](const Composition& entry, const std::pair<std::uint32_t, std::uint32_t>& value) {
+            return std::pair{entry.first, entry.second} < value;
+        });
+    if (it == kCompositions.end() || it->first != first || it->second != second) return 0;
+    return it->composite;
+}
+
+std::string NormalizeNfc(std::string_view text) {
+    if (std::all_of(text.begin(), text.end(),
+                    [](char byte) { return static_cast<unsigned char>(byte) < 0x80; })) {
+        return std::string(text);
+    }
+
+    // Canonical decomposition.
+    std::vector<std::uint32_t> code_points;
+    code_points.reserve(text.size());
+    for (std::size_t offset = 0; offset < text.size();) {
+        Decompose(DecodeUtf8(text, offset), code_points);
+    }
+
+    // Canonical ordering: stable sort of each run of non-starters by class.
+    for (std::size_t start = 0; start < code_points.size();) {
+        if (CombiningClass(code_points[start]) == 0) {
+            ++start;
+            continue;
+        }
+        auto end = start;
+        while (end < code_points.size() && CombiningClass(code_points[end]) != 0) ++end;
+        std::stable_sort(
+            code_points.begin() + static_cast<std::ptrdiff_t>(start),
+            code_points.begin() + static_cast<std::ptrdiff_t>(end),
+            [](std::uint32_t a, std::uint32_t b) { return CombiningClass(a) < CombiningClass(b); });
+        start = end;
+    }
+
+    // Canonical composition. A character combines with the last starter unless
+    // a character between them has a class of 0 or at least its own.
+    std::vector<std::uint32_t> composed;
+    composed.reserve(code_points.size());
+    std::size_t starter = 0;
+    int last_class = -1;  // No starter yet.
+    for (const auto code_point : code_points) {
+        const int code_class = CombiningClass(code_point);
+        if (last_class != -1 && (last_class < code_class || last_class == 0) &&
+            (last_class != 0 || starter + 1 == composed.size())) {
+            if (const auto composite = Compose(composed[starter], code_point); composite != 0) {
+                composed[starter] = composite;
+                continue;
             }
         }
-        if (matches) return contraction.size();
+        if (code_class == 0) {
+            starter = composed.size();
+            last_class = 0;
+        } else if (last_class != -1) {
+            last_class = code_class;
+        }
+        composed.push_back(code_point);
     }
-    return 0;
+
+    std::string result;
+    result.reserve(text.size());
+    for (const auto code_point : composed) AppendUtf8(result, code_point);
+    return result;
 }
 
+// -- Pre-tokenization --
+
+// Splits text as the Qwen pre-tokenizer regex does:
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|
+//    ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 std::vector<std::string_view> PreTokenize(std::string_view text) {
+    struct Unit {
+        std::size_t offset;
+        std::uint32_t code_point;
+        CharClass value;
+    };
+    std::vector<Unit> units;
+    units.reserve(text.size() + 1);
+    for (std::size_t offset = 0; offset < text.size();) {
+        const auto start = offset;
+        const auto code_point = DecodeUtf8(text, offset);
+        units.push_back({start, code_point, Classify(code_point)});
+    }
+    const auto count = units.size();
+    units.push_back({text.size(), 0, CharClass::kOther});
+
+    const auto is = [&](std::size_t i, CharClass value) {
+        return i < count && units[i].value == value;
+    };
+    const auto is_letter = [&](std::size_t i) { return is(i, CharClass::kLetter); };
+    const auto is_number = [&](std::size_t i) { return is(i, CharClass::kNumber); };
+    const auto is_space = [&](std::size_t i) { return is(i, CharClass::kSpace); };
+    const auto is_other = [&](std::size_t i) { return is(i, CharClass::kOther); };
+    const auto is_newline = [&](std::size_t i) {
+        return i < count && (units[i].code_point == '\r' || units[i].code_point == '\n');
+    };
+    // Case-insensitive contractions. Under Unicode case folding, U+017F LATIN
+    // SMALL LETTER LONG S also matches s.
+    const auto contraction_length = [&](std::size_t i) -> std::size_t {
+        if (units[i].code_point != '\'') return 0;
+        static constexpr std::array<std::string_view, 7> contractions{
+            "s", "t", "re", "ve", "m", "ll", "d"};
+        for (const auto contraction : contractions) {
+            auto matches = i + contraction.size() < count;
+            for (std::size_t k = 0; matches && k < contraction.size(); ++k) {
+                auto code_point = units[i + 1 + k].code_point;
+                if (code_point >= 'A' && code_point <= 'Z') code_point += 'a' - 'A';
+                if (code_point == 0x17f) code_point = 's';
+                matches = code_point == static_cast<std::uint32_t>(contraction[k]);
+            }
+            if (matches) return contraction.size() + 1;
+        }
+        return 0;
+    };
+
     std::vector<std::string_view> pieces;
-    for (std::size_t start = 0; start < text.size();) {
+    for (std::size_t start = 0; start < count;) {
         auto end = start;
-        if (const auto contraction = ContractionLength(text, start); contraction != 0) {
+        if (const auto contraction = contraction_length(start); contraction != 0) {
             end += contraction;
+        } else if (is_letter(start) ||
+                   (!is_newline(start) && !is_number(start) && is_letter(start + 1))) {
+            if (!is_letter(start)) ++end;
+            while (is_letter(end)) ++end;
+        } else if (is_number(start)) {
+            ++end;
+        } else if (is_other(start) || (units[start].code_point == ' ' && is_other(start + 1))) {
+            if (!is_other(start)) ++end;
+            while (is_other(end)) ++end;
+            while (is_newline(end)) ++end;
         } else {
-            const auto current = static_cast<unsigned char>(text[end]);
-            const auto next_is_letter = end + 1 < text.size() &&
-                IsLetter(static_cast<unsigned char>(text[end + 1]));
-            if (IsLetter(current) || (!IsNewline(current) && !IsLetter(current) &&
-                                      !IsNumber(current) && next_is_letter)) {
-                if (!IsLetter(current)) ++end;
-                while (end < text.size() &&
-                       IsLetter(static_cast<unsigned char>(text[end]))) ++end;
-            } else if (IsNumber(current)) {
-                ++end;
+            auto whitespace_end = end;
+            auto last_newline = count;
+            while (is_space(whitespace_end)) {
+                if (is_newline(whitespace_end)) last_newline = whitespace_end;
+                ++whitespace_end;
+            }
+            if (last_newline != count) {
+                end = last_newline + 1;
+            } else if (whitespace_end < count && whitespace_end - end > 1) {
+                end = whitespace_end - 1;
             } else {
-                if (current == ' ' && end + 1 < text.size() &&
-                    IsPunctuation(static_cast<unsigned char>(text[end + 1]))) ++end;
-                if (end < text.size() &&
-                    IsPunctuation(static_cast<unsigned char>(text[end]))) {
-                    while (end < text.size() &&
-                           IsPunctuation(static_cast<unsigned char>(text[end]))) ++end;
-                    while (end < text.size() &&
-                           IsNewline(static_cast<unsigned char>(text[end]))) ++end;
-                } else {
-                    auto whitespace_end = end;
-                    auto last_newline = std::string_view::npos;
-                    while (whitespace_end < text.size() &&
-                           IsSpace(static_cast<unsigned char>(text[whitespace_end]))) {
-                        if (IsNewline(static_cast<unsigned char>(text[whitespace_end]))) {
-                            last_newline = whitespace_end;
-                        }
-                        ++whitespace_end;
-                    }
-                    if (last_newline != std::string_view::npos) {
-                        end = last_newline + 1;
-                    } else if (whitespace_end < text.size() && whitespace_end - end > 1) {
-                        end = whitespace_end - 1;
-                    } else {
-                        end = whitespace_end;
-                    }
-                }
+                end = whitespace_end;
             }
         }
         if (end == start) ++end;
-        pieces.push_back(text.substr(start, end - start));
+        pieces.push_back(text.substr(units[start].offset, units[end].offset - units[start].offset));
         start = end;
     }
     return pieces;
@@ -523,8 +731,12 @@ Tokenizer::Tokenizer(const Model& model)
     if (auto added = LoadAddedTokens(model); !added.empty()) {
         special_tokens_.clear();
         for (auto& token : added) {
-            (token.normalized ? normalized_tokens_ : special_tokens_)
-                .emplace_back(std::move(token.content), token.id);
+            if (token.normalized) {
+                // Matched in normalized text, so normalized like it.
+                normalized_tokens_.emplace_back(NormalizeNfc(token.content), token.id);
+            } else {
+                special_tokens_.emplace_back(std::move(token.content), token.id);
+            }
         }
         SortLongestFirst(special_tokens_);
         SortLongestFirst(normalized_tokens_);
@@ -598,10 +810,12 @@ void Tokenizer::EncodePiece(std::string_view piece, std::vector<std::int32_t>& o
 }
 
 void Tokenizer::EncodeOrdinary(std::string_view text, std::vector<std::int32_t>& out) const {
-    // Added tokens with normalized=true are matched in the text between the
-    // others. The pieces around them are pre-tokenized separately.
+    // Normalized per segment between the normalized=false added tokens, as
+    // Hugging Face does. Added tokens with normalized=true are matched in the
+    // normalized text; the pieces around them are pre-tokenized separately.
+    const auto normalized = NormalizeNfc(text);
     SplitOnTokens(
-        text, normalized_tokens_,
+        normalized, normalized_tokens_,
         [&](std::string_view part) {
             for (const auto piece : PreTokenize(part)) EncodePiece(piece, out);
         },
