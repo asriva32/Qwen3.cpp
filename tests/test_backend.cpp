@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -117,6 +118,22 @@ void RunOnBoth(Backends& backends, Operation operation) {
 
 int failures = 0;
 
+bool Mismatch(float cpu, float cuda, Tolerance tolerance) {
+    return !std::isfinite(cpu) || !std::isfinite(cuda) ||
+        std::abs(cpu - cuda) > tolerance.absolute + tolerance.relative * std::abs(cpu);
+}
+
+void CheckMismatchDetectsNonFinite() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float infinity = std::numeric_limits<float>::infinity();
+    const bool detected = Mismatch(nan, 1.0f, kExact) && Mismatch(1.0f, nan, kExact) &&
+        Mismatch(nan, nan, kExact) && Mismatch(infinity, infinity, kExact) &&
+        Mismatch(-infinity, 1.0f, kMatmul) && !Mismatch(1.0f, 1.0f, kExact);
+    if (!detected) {
+        throw std::runtime_error("Compare does not reject non-finite values");
+    }
+}
+
 void Compare(
     const std::string& op,
     int batch_size,
@@ -129,8 +146,7 @@ void Compare(
     size_t mismatches = 0;
     for (size_t i = 0; i < cpu.size(); ++i) {
         const float difference = std::abs(cpu[i] - cuda[i]);
-        if (!std::isfinite(cuda[i]) ||
-            difference > tolerance.absolute + tolerance.relative * std::abs(cpu[i])) {
+        if (Mismatch(cpu[i], cuda[i], tolerance)) {
             ++mismatches;
         }
         max_absolute = std::max(max_absolute, difference);
@@ -330,6 +346,12 @@ void RunAll() {
 }  // namespace
 
 int main() {
+    try {
+        CheckMismatchDetectsNonFinite();
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
     std::string reason;
 #if QWEN3_HAS_CUDA
     if (CudaDeviceCount() == 0) reason = "no CUDA device found";
