@@ -10,7 +10,6 @@ extern "C" void free_cuda(void* device);
 extern "C" void set_cuda_device(int device);
 extern "C" void download_cuda(void* host, const void* device, size_t size);
 extern "C" void synchronize_cuda();
-bool cuda_backend_available() noexcept;
 
 void  rmsnorm_gpu(float *out, const float *x, const std::bfloat16_t *weights, float eps, int n, int batch_size = 1);
 void  matmul_gpu(float *out, const float *x, const std::bfloat16_t *y, int n, int m, int batch_size = 1);

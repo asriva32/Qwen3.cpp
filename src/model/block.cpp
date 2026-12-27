@@ -1,4 +1,4 @@
-#include "layers.h"
+#include "block.h"
 
 #include <stdexcept>
 
@@ -27,7 +27,7 @@ auto Block::Forward(
         throw std::invalid_argument("Block input must not be null");
     }
     if (num_tokens == 0) {
-        throw std::invalid_argument("Prefill requires at least one token");
+        throw std::invalid_argument("Forward requires at least one token");
     }
     if (pos < 0) {
         throw std::out_of_range("Token position must not be negative");
@@ -35,10 +35,10 @@ auto Block::Forward(
     const auto start = static_cast<size_t>(pos);
     const auto context_length = static_cast<size_t>(config->max_seq_len);
     if (start > context_length || num_tokens > context_length - start) {
-        throw std::out_of_range("Prefill chunk exceeds maximum context length");
+        throw std::out_of_range("Tokens exceed the maximum context length");
     }
     if (num_tokens > state.batch_capacity) {
-        throw std::length_error("Prefill chunk exceeds CPU batch capacity");
+        throw std::length_error("Tokens exceed the State batch capacity");
     }
     const auto batch_size = static_cast<int>(num_tokens);
     auto* q = state.q.Get<float>();

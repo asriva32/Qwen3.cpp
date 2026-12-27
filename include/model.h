@@ -13,7 +13,7 @@
 #include <vector>
 #include "backend.h"
 #include "config.h"
-#include "layers.h"
+#include "block.h"
 #include "model_file.h"
 #include "state.h"
 #include "utils.h"

@@ -74,24 +74,24 @@ add_dependencies(qwen3_tokenizer_ffi qwen3_tokenizer_ffi_build)
 add_library(qwen3_core STATIC
     src/backend/backend.cpp
     src/backend/cpu/cpu_backend.cpp
-    src/backend/cuda/cuda_backend.cpp
-    src/backend/layers/layers.cpp
-    src/backend/model/model.cpp
-    src/backend/sampler/sampler.cpp
+    src/backend/cpu/kernels.cpp
     src/format/config.cpp
     src/format/model_file.cpp
     src/format/tokenizer_data.cpp
+    src/model/block.cpp
+    src/model/model.cpp
+    src/model/sampler.cpp
     src/tokenizer/tokenizer.cpp
-    src/backend/inference/inference.cpp
 )
 if(QWEN3_ENABLE_CUDA)
-    target_sources(qwen3_core PRIVATE src/backend/inference/infer.cu)
+    target_sources(qwen3_core PRIVATE
+        src/backend/cuda/cuda_backend.cpp
+        src/backend/cuda/kernels.cu
+    )
     set_target_properties(qwen3_core PROPERTIES
         CUDA_STANDARD 23
         CUDA_STANDARD_REQUIRED ON
     )
-else()
-    target_sources(qwen3_core PRIVATE src/backend/inference/infer_stub.cpp)
 endif()
 target_include_directories(qwen3_core
     PUBLIC

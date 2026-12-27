@@ -170,7 +170,7 @@ auto Model::Forward(
     const auto start = static_cast<size_t>(pos);
     const auto context_length = static_cast<size_t>(config.max_seq_len);
     if (start > context_length || num_tokens > context_length - start) {
-        throw std::out_of_range("Prefill chunk exceeds maximum context length");
+        throw std::out_of_range("Tokens exceed the maximum context length");
     }
 
     for (auto t{0uz}; t < num_tokens; ++t) {

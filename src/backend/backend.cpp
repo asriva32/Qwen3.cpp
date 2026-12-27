@@ -4,8 +4,9 @@
 #include <utility>
 
 #include "cpu_backend.h"
+#if QWEN3_HAS_CUDA
 #include "cuda_backend.h"
-#include "cuda_kernels.h"
+#endif
 
 Buffer::Buffer(void* data, std::size_t size, FreeFunction free) noexcept
     : data_(data), size_(size), free_(free) {}
@@ -40,12 +41,11 @@ auto Buffer::Release() noexcept -> void {
 
 auto CreateBackend(Device device) -> std::unique_ptr<Backend> {
     if (device == Device::GPU) {
-        if (!cuda_backend_available()) {
-            throw std::runtime_error(
-                "GPU inference is unavailable in this CPU-only build"
-            );
-        }
+#if QWEN3_HAS_CUDA
         return std::make_unique<CudaBackend>();
+#else
+        throw std::runtime_error("GPU inference is unavailable in this CPU-only build");
+#endif
     }
     return std::make_unique<CpuBackend>();
 }

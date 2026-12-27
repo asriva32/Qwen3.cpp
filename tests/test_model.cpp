@@ -13,7 +13,7 @@
 #include "cpu_backend.h"
 #include "model.h"
 #include "cpu_kernels.h"
-#include "layers.h"
+#include "block.h"
 #include "sampler.h"
 #include "tokenizer.h"
 

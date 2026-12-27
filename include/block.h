@@ -1,7 +1,6 @@
-#ifndef LAYERS_H
-#define LAYERS_H
-#include <stdfloat>
-#include <vector>
+#ifndef BLOCK_H
+#define BLOCK_H
+#include <cstddef>
 #include "backend.h"
 #include "config.h"
 #include "state.h"
