@@ -156,8 +156,7 @@ auto Block::ForwardPrefillGPU(
     add_gpu(x, projected, num_tokens * static_cast<size_t>(config->dim));
 }
 
-// ForwardPrefill
-auto Block::ForwardPrefillCPU(
+auto Block::ForwardCPU(
     float *x,
     size_t num_tokens,
     int pos,
@@ -451,100 +450,4 @@ auto Block::ForwardGPU(
         config->dim
     );
     add_gpu(x, projected, config->dim);
-}
-
-auto Block::ForwardCPU(
-    float* x,
-    int pos,
-    int num_sink,
-    int kv_pos,
-    int kv_len,
-    State &state
-) -> void {
-    if (!x) {
-        throw std::invalid_argument("Block input must not be null");
-    }
-    auto& q = state.q;
-    auto& k = state.k;
-    auto& v = state.v;
-    auto& norm_buffer = state.norm_buffer;
-    auto& attn_scores = state.attn_scores;
-    auto& attn_output = state.attn_output;
-    auto& projected = state.projected;
-
-
-    const auto q_dim = config->n_heads * config->head_dim;
-    const auto kv_dim = config->n_kv_heads * config->head_dim;
-
-    rmsnorm_cpu(norm_buffer, x, attn_norm_.data , config->norm_eps, config->dim);
-    matmul_cpu(q, norm_buffer, wq_.data, q_dim, config->dim);
-    matmul_cpu(k, norm_buffer, wk_.data, kv_dim, config->dim);
-    matmul_cpu(v, norm_buffer, wv_.data, kv_dim, config->dim);
-
-    for (auto head = 0; head < config->n_heads; ++head) {
-        auto* q_head = q + head * config->head_dim;
-        rmsnorm_cpu(q_head, q_head, q_norm_.data, config->norm_eps, config->head_dim);
-    }
-    for (auto head = 0; head < config->n_kv_heads; ++head) {
-        auto* k_head = k + head * config->head_dim;
-        rmsnorm_cpu(k_head, k_head, k_norm_.data, config->norm_eps, config->head_dim);
-    }
-
-    rope_cpu(q, q_dim, config->head_dim, pos, config->rope_theta, config->rotary_dim);
-    rope_cpu(k, kv_dim, config->head_dim, pos, config->rope_theta, config->rotary_dim);
-
-    for (auto i = 0; i < kv_dim; i++) {
-        k_[i + kv_pos * kv_dim] = static_cast<std::bfloat16_t>(k[i]);
-        v_[i + kv_pos * kv_dim] = static_cast<std::bfloat16_t>(v[i]);
-    }
-
-    // Keep sink tokens at a constant relative distance after the ring buffer fills.
-    for (auto sink = 0; sink < num_sink; ++sink) {
-        for (auto i = 0; i < kv_dim; i++) {
-            k[i] = static_cast<float>(k_[sink * kv_dim + i]);
-        }
-        rope_cpu(k, kv_dim, config->head_dim, 1, config->rope_theta, config->rotary_dim);
-
-        for (auto i = 0; i < kv_dim; i++) {
-            k_[sink * kv_dim + i] = static_cast<std::bfloat16_t>(k[i]);
-        }
-    }
-
-    const auto queries_per_kv_head = config->n_heads / config->n_kv_heads;
-    int head;
-    #pragma omp parallel for private(head)
-    for (head = 0; head < config->n_heads; ++head) {
-        const auto kv_head = head / queries_per_kv_head;
-        attn_cpu(
-            attn_output + head * config->head_dim,
-            attn_scores + head * config->max_seq_len,
-            q + head * config->head_dim,
-            k_ + kv_head * config->head_dim,
-            v_ + kv_head * config->head_dim,
-            config->head_dim,
-            config->n_kv_heads,
-            kv_len
-        );
-    }
-
-    matmul_cpu(projected, attn_output, wo_.data, config->dim, q_dim);
-    for (auto i = 0; i < config->dim; ++i) {
-        x[i] += projected[i];
-    }
-
-    rmsnorm_cpu(norm_buffer, x, mlp_norm_.data, config->norm_eps, config->dim);
-    ffn_cpu(
-        projected,
-        state.lin1,
-        state.lin2,
-        norm_buffer,
-        w1_.data,
-        w2_.data,
-        w3_.data,
-        config->hidden_dim,
-        config->dim
-    );
-    for (auto i = 0; i < config->dim; ++i) {
-        x[i] += projected[i];
-    }
 }

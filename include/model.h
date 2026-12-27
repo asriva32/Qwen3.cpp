@@ -53,8 +53,7 @@ public:
 
 private:
     void InitializeInference(const ModelFile& file, int context_length);
-    void PrefillCPU(const std::span<const std::int32_t> tokens, int pos, State &state);
-    void ForwardTokenCPU(std::int32_t token, int pos, State &state);
+    void ForwardCPU(const std::span<const std::int32_t> tokens, int pos, State &state);
     void PrefillGPU(const std::span<const std::int32_t> tokens, int pos, State &state);
     void ForwardTokenGPU(std::int32_t token, int pos, State &state);
     void ReleaseInference() noexcept;
