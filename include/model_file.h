@@ -9,6 +9,8 @@
 #include "config.h"
 #include "utils.h"
 
+std::string FormatShape(const std::vector<size_t>& shape);
+
 class ModelFile {
 public:
     explicit ModelFile(const std::string& path);

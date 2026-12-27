@@ -36,7 +36,6 @@ public:
 private:
     void Release() noexcept;
     void TakeOwnership(Block& other) noexcept;
-    void ValidateWeights() const;
 
     std::bfloat16_t *k_ = nullptr; // (seq_len, n_kv_heads * head_dim)
     std::bfloat16_t *v_ = nullptr; // (seq_len, n_kv_heads * head_dim)

@@ -131,6 +131,14 @@ if(BUILD_TESTING)
         COMMAND qwen3_validation_tests
                 "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
 
+    add_executable(qwen3_model_file_tests tests/test_model_file.cpp)
+    target_link_libraries(qwen3_model_file_tests PRIVATE qwen3_core)
+    add_test(NAME qwen3_model_file_tests
+        COMMAND qwen3_model_file_tests
+                "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model"
+                "${CMAKE_CURRENT_BINARY_DIR}/model_file_test.qwen3model")
+    set_tests_properties(qwen3_model_file_tests PROPERTIES TIMEOUT 60)
+
     add_executable(qwen3_tokenizer_tests tests/test_tokenizer.cpp)
     target_link_libraries(qwen3_tokenizer_tests PRIVATE qwen3_core)
     foreach(corpus added_tokens normalized_tokens unicode normalized_unicode)

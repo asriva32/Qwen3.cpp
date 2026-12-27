@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -55,6 +56,17 @@ auto DTypeSize(TensorDType dtype) -> size_t {
     std::unreachable();
 }
 
+auto IsKnownDType(TensorDType dtype) -> bool {
+    switch (dtype) {
+        case TensorDType::Float32:
+        case TensorDType::BFloat16:
+        case TensorDType::UInt8:
+        case TensorDType::Int32:
+            return true;
+    }
+    return false;
+}
+
 auto ShapeElementCount(const std::vector<size_t>& shape) -> size_t {
     auto count{1uz};
     for (const auto dim : shape) {
@@ -74,7 +86,10 @@ auto ValidateTensorByteSize(const TensorInfo& info) -> void {
     }
     const auto expected = element_count * dtype_size;
     if (expected != info.byte_size) {
-        throw std::runtime_error("Tensor byte size mismatch for " + info.name);
+        throw std::runtime_error(
+            "Tensor " + info.name + " has " + std::to_string(info.byte_size) +
+            " bytes, but shape " + FormatShape(info.shape) + " needs " +
+            std::to_string(expected));
     }
 }
 
@@ -101,6 +116,11 @@ auto ReadTensorInfo(std::istream& in) -> TensorInfo {
     };
     
     info.data_offset = CheckedTell(in);
+    if (!IsKnownDType(info.dtype)) {
+        throw std::runtime_error(
+            "Tensor " + info.name + " has unknown dtype " +
+            std::to_string(static_cast<std::uint32_t>(info.dtype)));
+    }
     ValidateTensorByteSize(info);
     return info;
 }
@@ -121,10 +141,6 @@ auto ValidateSupportedTensorType(const TensorInfo& info) -> void {
             return;
         }
         throw std::runtime_error("Unsupported tokenizer tensor dtype for " + info.name);
-    }
-
-    if (info.dtype != TensorDType::BFloat16) {
-        throw std::runtime_error("Only bf16 model tensors are supported: " + info.name);
     }
 }
 
@@ -160,6 +176,14 @@ auto ReadPayload(
 
 }  // namespace
 
+auto FormatShape(const std::vector<size_t>& shape) -> std::string {
+    std::string text = "[";
+    for (auto i{0uz}; i < shape.size(); ++i) {
+        text += (i == 0 ? "" : ", ") + std::to_string(shape[i]);
+    }
+    return text + "]";
+}
+
 struct ModelFile::Header {
     Config config;
     std::unordered_map<std::string, TensorInfo> tensors;
@@ -170,6 +194,7 @@ auto ModelFile::ReadHeader(const std::string& path) -> Header {
     if (!in) {
         throw std::runtime_error("Failed to open model file: " + path);
     }
+    const auto file_size = static_cast<size_t>(std::filesystem::file_size(path));
 
     char magic[8] = {};
     in.read(magic, sizeof(magic));
@@ -192,6 +217,12 @@ auto ModelFile::ReadHeader(const std::string& path) -> Header {
     const auto tensor_count = ReadValue<std::size_t>(in);
     for (auto i{0uz}; i < tensor_count; ++i) {
         TensorInfo info = ReadTensorInfo(in);
+        if (info.data_offset > file_size || info.byte_size > file_size - info.data_offset) {
+            throw std::runtime_error(
+                "Tensor " + info.name + " has " + std::to_string(info.byte_size) +
+                " bytes at offset " + std::to_string(info.data_offset) +
+                ", past the end of the file (" + std::to_string(file_size) + " bytes)");
+        }
         ValidateSupportedTensorType(info);
         if (!header.tensors.emplace(info.name, info).second) {
             throw std::runtime_error("Duplicate tensor record: " + info.name);
