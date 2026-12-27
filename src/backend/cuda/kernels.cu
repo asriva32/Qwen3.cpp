@@ -356,14 +356,22 @@ __global__ void attention_scores_kernel(
     const float *query = q + static_cast<size_t>(row) * head_dim;
     float *row_scores = scores + static_cast<size_t>(row) * max_seq_len;
 
-    for (int token = threadIdx.x; token < kv_len; token += blockDim.x) {
+    const int warp_in_block = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+    const int warps = blockDim.x / warpSize;
+    for (int token = warp_in_block; token < kv_len; token += warps) {
         const auto *key = k + static_cast<size_t>(token) * cache_stride +
             kv_head * head_dim;
         float sum = 0.0f;
-        for (int i = 0; i < head_dim; ++i) {
+        for (int i = lane; i < head_dim; i += warpSize) {
             sum += query[i] * to_float(key[i]);
         }
-        row_scores[token] = sum * scale;
+        for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+            sum += __shfl_down_sync(0xffffffff, sum, offset);
+        }
+        if (lane == 0) {
+            row_scores[token] = sum * scale;
+        }
     }
 }
 
