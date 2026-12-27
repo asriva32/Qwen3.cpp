@@ -1,12 +1,13 @@
-#include <cmath>
-#include <filesystem>
+#include "model_file.h"
+
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
-#include <iostream>
+#include <iterator>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <utility>
-
-#include "config.h"
-#include "model.h"
 
 
 namespace {
@@ -77,55 +78,6 @@ auto ValidateTensorByteSize(const TensorInfo& info) -> void {
     }
 }
 
-auto JsonValue(const std::string& json, const std::string& key) -> std::string {
-    const auto quoted_key = std::string{"\"" + key + "\":"};
-    const auto key_pos = json.find(quoted_key);
-    if (key_pos == std::string::npos) {
-        throw std::runtime_error("Missing metadata key: " + key);
-    }
-    auto pos = key_pos + quoted_key.size();
-    while (pos < json.size() && json[pos] == ' ') {
-        ++pos;
-    }
-    if (pos >= json.size()) {
-        throw std::runtime_error("Malformed metadata value for: " + key);
-    }
-
-    if (json[pos] == '"') {
-        const auto end = json.find('"', pos + 1);
-        if (end == std::string::npos) {
-            throw std::runtime_error("Unterminated string metadata value for: " + key);
-        }
-        return json.substr(pos + 1, end - pos - 1);
-    }
-
-    const auto end = json.find_first_of(",}", pos);
-    if (end == std::string::npos) {
-        throw std::runtime_error("Unterminated metadata value for: " + key);
-    }
-    return json.substr(pos, end - pos);
-}
-
-template<SupportedJsonValue T>
-auto GetJsonValue(const std::string &json, const std::string& key) -> T {
-    const auto value = JsonValue(json, key);
-    if constexpr (std::same_as<T, float>) {
-        return std::stof(JsonValue(json, key));
-    } else if constexpr (std::same_as<T, bool>) {
-        if (value == "true") {
-            return true;
-        } 
-        if (value == "false") {
-            return false;
-        }
-        throw std::runtime_error("Metadata value is not bool for: " + key);
-    } else if constexpr (std::same_as<T, std::int32_t>) {
-        return std::stoi(JsonValue(json, key));
-    } else if constexpr (std::same_as<T, std::string>) {
-        return value;
-    }
-}
-
 auto ReadTensorInfo(std::istream& in) -> TensorInfo {
     auto info = TensorInfo{};
     const auto name_size = ReadValue<std::uint32_t>(in);
@@ -176,7 +128,7 @@ auto ValidateSupportedTensorType(const TensorInfo& info) -> void {
     }
 }
 
-auto ReadTensorBytes(
+auto ReadPayload(
     const std::string& path,
     const TensorInfo& info,
     size_t element_size
@@ -208,26 +160,12 @@ auto ReadTensorBytes(
 
 }  // namespace
 
-auto LoadTensorBytes(
-    const std::string& path,
-    const TensorInfo& info,
-    TensorDType expected_dtype,
-    size_t element_size
-) -> std::vector<std::byte> {
-    if (info.dtype != expected_dtype) {
-        throw std::runtime_error("Tensor dtype mismatch: " + info.name);
-    }
-    return ReadTensorBytes(path, info, element_size);
-}
+struct ModelFile::Header {
+    Config config;
+    std::unordered_map<std::string, TensorInfo> tensors;
+};
 
-
-Model::Model(const std::string& path, int context_length, Device device) : device(device) {
-    if (device == Device::GPU && !cuda_backend_available()) {
-        throw std::runtime_error(
-            "GPU inference is unavailable in this CPU-only build"
-        );
-    }
-
+auto ModelFile::ReadHeader(const std::string& path) -> Header {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         throw std::runtime_error("Failed to open model file: " + path);
@@ -246,50 +184,56 @@ Model::Model(const std::string& path, int context_length, Device device) : devic
 
     const auto metadata_size = ReadValue<std::size_t>(in);
     const auto metadata_json = ReadString(in, metadata_size);
-    inference_config_ = std::make_shared<Config>(metadata_json);
-    if (inference_config_->dtype != "bf16") {
+    Header header{Config(metadata_json), {}};
+    if (header.config.dtype != "bf16") {
         throw std::runtime_error("Only bf16 Qwen3.bin files are supported");
     }
-
-    model_path_ = path;
-    model_max_seq_len_ = inference_config_->max_seq_len;
 
     const auto tensor_count = ReadValue<std::size_t>(in);
     for (auto i{0uz}; i < tensor_count; ++i) {
         TensorInfo info = ReadTensorInfo(in);
         ValidateSupportedTensorType(info);
-        if (!tensors_.emplace(info.name, info).second) {
+        if (!header.tensors.emplace(info.name, info).second) {
             throw std::runtime_error("Duplicate tensor record: " + info.name);
         }
         SkipBytes(in, info.byte_size);
     }
-
-    if (device == Device::GPU) {
-        set_cuda_device(0);
-    }
-    InitializeInference(context_length);
+    return header;
 }
 
-// Load Config
-Config::Config(const std::string& json) {
-    arch                = GetJsonValue<std::string>(json, "arch");
-    dtype               = GetJsonValue<std::string>(json, "dtype");
-    act_type            = GetJsonValue<std::string>(json, "act_type");
-    dim                 = GetJsonValue<std::int32_t>(json, "dim");
-    hidden_dim          = GetJsonValue<std::int32_t>(json, "hidden_dim");
-    head_dim            = GetJsonValue<std::int32_t>(json, "head_dim");
-    n_layers            = GetJsonValue<std::int32_t>(json, "n_layers");
-    n_heads             = GetJsonValue<std::int32_t>(json, "n_heads");
-    n_kv_heads          = GetJsonValue<std::int32_t>(json, "n_kv_heads");
-    vocab_size          = GetJsonValue<std::int32_t>(json, "vocab_size");
-    max_seq_len         = GetJsonValue<std::int32_t>(json, "max_seq_len");
-    bos_token_id        = GetJsonValue<std::int32_t>(json, "bos_token_id");
-    eos_token_id        = GetJsonValue<std::int32_t>(json, "eos_token_id");
-    rotary_dim          = GetJsonValue<std::int32_t>(json, "rotary_dim");
-    rope_theta          = GetJsonValue<float>(json, "rope_theta");
-    norm_eps            = GetJsonValue<float>(json, "norm_eps");
-    tie_word_embeddings = GetJsonValue<bool>(json, "tie_word_embeddings");
-    attention_bias      = GetJsonValue<bool>(json, "attention_bias");
-    qk_norm             = GetJsonValue<bool>(json, "qk_norm");
-    ValidateConfig();
+ModelFile::ModelFile(const std::string& path) : ModelFile(path, ReadHeader(path)) {}
+
+ModelFile::ModelFile(const std::string& path, Header header)
+    : path_(path), config_(std::move(header.config)), tensors_(std::move(header.tensors)) {}
+
+auto ModelFile::GetPath() const noexcept -> const std::string& {
+    return path_;
+}
+
+auto ModelFile::GetConfig() const noexcept -> const Config& {
+    return config_;
+}
+
+auto ModelFile::GetTensorIndex() const noexcept
+    -> const std::unordered_map<std::string, TensorInfo>& {
+    return tensors_;
+}
+
+auto ModelFile::GetTensorInfo(const std::string& name) const -> const TensorInfo& {
+    const auto it = tensors_.find(name);
+    if (it == tensors_.end()) {
+        throw std::runtime_error("Tensor not found: " + name);
+    }
+    return it->second;
+}
+
+auto ModelFile::ReadTensorBytes(
+    const TensorInfo& info,
+    TensorDType expected_dtype,
+    size_t element_size
+) const -> std::vector<std::byte> {
+    if (info.dtype != expected_dtype) {
+        throw std::runtime_error("Tensor dtype mismatch: " + info.name);
+    }
+    return ReadPayload(path_, info, element_size);
 }

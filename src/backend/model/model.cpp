@@ -57,12 +57,25 @@ auto Model::CopyLogits() const -> std::vector<float> {
     return logits;
 }
 
-auto Model::GetTensorIndex() const noexcept
-    -> const std::unordered_map<std::string, TensorInfo>& {
-    return tensors_;
+Model::Model(const ModelFile& file, int context_length, Device device)
+    : inference_config_(std::make_shared<Config>(file.GetConfig())),
+      model_max_seq_len_(file.GetConfig().max_seq_len),
+      device(device) {
+    if (device == Device::GPU && !cuda_backend_available()) {
+        throw std::runtime_error(
+            "GPU inference is unavailable in this CPU-only build"
+        );
+    }
+    if (device == Device::GPU) {
+        set_cuda_device(0);
+    }
+    InitializeInference(file, context_length);
 }
 
-auto Model::InitializeInference(int context_length) -> void {
+Model::Model(const std::string& path, int context_length, Device device)
+    : Model(ModelFile(path), context_length, device) {}
+
+auto Model::InitializeInference(const ModelFile& file, int context_length) -> void {
     if (inference_mode_) {
         return;
     }
@@ -77,12 +90,12 @@ auto Model::InitializeInference(int context_length) -> void {
     config.max_seq_len = context_length;
     using bf16 = std::bfloat16_t;
 
-    auto embedding  = LoadTensorData<bf16>("model.embed.weight");
-    auto final_norm = LoadTensorData<bf16>("model.norm.weight");
+    auto embedding  = file.LoadTensor<bf16>("model.embed.weight").data;
+    auto final_norm = file.LoadTensor<bf16>("model.norm.weight").data;
     BuildWeightTensor(embedding_, embedding, device);
     BuildWeightTensor(final_norm_, final_norm, device);
     if (!config.tie_word_embeddings) {
-        auto output = LoadTensorData<bf16>("model.output.weight");
+        auto output = file.LoadTensor<bf16>("model.output.weight").data;
         BuildWeightTensor(output_, output, device);
     }
 
@@ -93,17 +106,17 @@ auto Model::InitializeInference(int context_length) -> void {
     for (auto layer{0}; layer < config.n_layers; ++layer) {
         const std::string prefix = "model.layers." + std::to_string(layer);
         Block block(&GetInferenceConfig(), device);
-        auto attn_norm = LoadTensorData<bf16>(prefix + ".attn.norm.weight");
-        auto q_norm    = LoadTensorData<bf16>(prefix + ".attn.q_norm.weight");
-        auto k_norm    = LoadTensorData<bf16>(prefix + ".attn.k_norm.weight");
-        auto wq        = LoadTensorData<bf16>(prefix + ".attn.wq.weight");
-        auto wk        = LoadTensorData<bf16>(prefix + ".attn.wk.weight");
-        auto wv        = LoadTensorData<bf16>(prefix + ".attn.wv.weight");
-        auto wo        = LoadTensorData<bf16>(prefix + ".attn.wo.weight");
-        auto mlp_norm  = LoadTensorData<bf16>(prefix + ".mlp.norm.weight");
-        auto w1        = LoadTensorData<bf16>(prefix + ".mlp.w1.weight");
-        auto w2        = LoadTensorData<bf16>(prefix + ".mlp.w2.weight");
-        auto w3        = LoadTensorData<bf16>(prefix + ".mlp.w3.weight");
+        auto attn_norm = file.LoadTensor<bf16>(prefix + ".attn.norm.weight").data;
+        auto q_norm    = file.LoadTensor<bf16>(prefix + ".attn.q_norm.weight").data;
+        auto k_norm    = file.LoadTensor<bf16>(prefix + ".attn.k_norm.weight").data;
+        auto wq        = file.LoadTensor<bf16>(prefix + ".attn.wq.weight").data;
+        auto wk        = file.LoadTensor<bf16>(prefix + ".attn.wk.weight").data;
+        auto wv        = file.LoadTensor<bf16>(prefix + ".attn.wv.weight").data;
+        auto wo        = file.LoadTensor<bf16>(prefix + ".attn.wo.weight").data;
+        auto mlp_norm  = file.LoadTensor<bf16>(prefix + ".mlp.norm.weight").data;
+        auto w1        = file.LoadTensor<bf16>(prefix + ".mlp.w1.weight").data;
+        auto w2        = file.LoadTensor<bf16>(prefix + ".mlp.w2.weight").data;
+        auto w3        = file.LoadTensor<bf16>(prefix + ".mlp.w3.weight").data;
 
         BuildWeightTensor(block.attn_norm_, attn_norm, device);
         BuildWeightTensor(block.q_norm_, q_norm, device);

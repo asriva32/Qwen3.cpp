@@ -6,13 +6,13 @@
 
 #include <qwen3_tokenizer_ffi.h>
 
-#include "model.h"
+#include "model_file.h"
 
 namespace {
 
-std::vector<std::string> LoadVocabulary(const Model& model) {
-    const auto bytes = model.LoadTensor<std::uint8_t>("tokenizer.tokens").data;
-    const auto offsets = model.LoadTensor<std::int32_t>("tokenizer.offsets").data;
+std::vector<std::string> LoadVocabulary(const ModelFile& file) {
+    const auto bytes = file.LoadTensor<std::uint8_t>("tokenizer.tokens").data;
+    const auto offsets = file.LoadTensor<std::int32_t>("tokenizer.offsets").data;
     std::vector<std::string> vocabulary;
     vocabulary.reserve(offsets.size());
 
@@ -71,12 +71,12 @@ Tokenizer::Tokenizer(std::vector<std::string> vocabulary, std::string_view token
                                tokenizer_json.size(), &library_->handle));
 }
 
-Tokenizer::Tokenizer(const Model& model)
-    : Tokenizer(LoadVocabulary(model), [&] {
-          const auto json = model.LoadTensor<std::uint8_t>("tokenizer.json").data;
+Tokenizer::Tokenizer(const ModelFile& file)
+    : Tokenizer(LoadVocabulary(file), [&] {
+          const auto json = file.LoadTensor<std::uint8_t>("tokenizer.json").data;
           return std::string(json.begin(), json.end());
       }()) {
-    if (VocabSize() != static_cast<std::size_t>(model.GetConfig()->vocab_size)) {
+    if (VocabSize() != static_cast<std::size_t>(file.GetConfig().vocab_size)) {
         throw std::runtime_error("Tokenizer vocabulary size does not match model config");
     }
 }

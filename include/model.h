@@ -2,7 +2,6 @@
 #define MODEL_H
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -10,11 +9,11 @@
 #include <stdfloat>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "config.h"
 #include "layers.h"
+#include "model_file.h"
 #include "state.h"
 #include "utils.h"
 
@@ -22,7 +21,7 @@
 class Model {
 public:
     using TokenCallback = std::function<void(std::int32_t)>;
-    // loads all tensors
+    explicit Model(const ModelFile& file, int context_length = 512, Device device = Device::CPU);
     explicit Model(const std::string& path, int context_length = 512, Device device = Device::CPU);
     ~Model();
 
@@ -34,25 +33,7 @@ public:
     const Config* GetConfig() const noexcept;
     // In Generate's on_token callback: the logits that produced that token.
     std::vector<float> CopyLogits() const;
-    const std::unordered_map<std::string, TensorInfo>& GetTensorIndex() const noexcept;
-    
-    void InitializeInference(int context_length = 512);
 
-    template <SupportedTensorElement T>
-    Tensor<T> LoadTensor(const std::string& name) const {
-        const auto it = tensors_.find(name);
-        if (it == tensors_.end()) {
-            throw std::runtime_error("Tensor not found: " + name);
-        }
-
-        const TensorInfo& info = it->second;
-        const std::vector<std::byte> bytes = LoadTensorBytes(
-            model_path_, info, ExpectedDType<T>(), sizeof(T));
-
-        std::vector<T> data(bytes.size() / sizeof(T));
-        std::memcpy(data.data(), bytes.data(), bytes.size());
-        return Tensor<T>{info, std::move(data)};
-    }
     GenerationResult Generate(
         const std::vector<std::int32_t>& prompt_tokens,
         size_t max_generated_tokens = 512,
@@ -71,19 +52,13 @@ public:
     }
 
 private:
-    template <SupportedTensorElement T>
-    auto LoadTensorData(const std::string& name) const -> std::vector<T> {
-        return LoadTensor<T>(name).data;
-    }
-
+    void InitializeInference(const ModelFile& file, int context_length);
     void PrefillCPU(const std::span<const std::int32_t> tokens, int pos, State &state);
     void ForwardTokenCPU(std::int32_t token, int pos, State &state);
     void PrefillGPU(const std::span<const std::int32_t> tokens, int pos, State &state);
     void ForwardTokenGPU(std::int32_t token, int pos, State &state);
     void ReleaseInference() noexcept;
 
-    std::string model_path_;
-    std::unordered_map<std::string, TensorInfo> tensors_;
     std::shared_ptr<Config> inference_config_;
     int model_max_seq_len_ = 0;
     std::vector<Block> blocks_;

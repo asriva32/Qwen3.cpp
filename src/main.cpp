@@ -154,8 +154,9 @@ int main(int argc, char** argv) {
             omp_set_num_threads(options.threads);
         }
         Device device = (options.device == "gpu" ? Device::GPU : Device::CPU);
-        Model model(options.model_path, options.context_length, device);
-        const Tokenizer tokenizer(model);
+        const ModelFile file(options.model_path);
+        Model model(file, options.context_length, device);
+        const Tokenizer tokenizer(file);
         const auto prompt_tokens = options.prompt
             ? tokenizer.Encode(
                   options.raw_prompt ? *options.prompt : FormatChatPrompt(*options.prompt)
