@@ -1,6 +1,6 @@
 #include "layers.h"
 
-auto Block::ForwardPrefillGPU(
+auto Block::ForwardGPU(
     float *x,
     size_t num_tokens,
     int pos,
@@ -363,91 +363,4 @@ auto Block::ForwardCPU(
             x[t * config->dim + i] += projected[t * config->dim + i];
         }
     }
-}
-
-auto Block::ForwardGPU(
-    float* x,
-    int pos,
-    int num_sink,
-    int kv_pos,
-    int kv_len,
-    State &state
-) -> void {
-    if (!x) {
-        throw std::invalid_argument("Block input must not be null");
-    }
-    auto& q = state.q;
-    auto& k = state.k;
-    auto& v = state.v;
-    auto& norm_buffer = state.norm_buffer;
-    auto& attn_scores = state.attn_scores;
-    auto& attn_output = state.attn_output;
-    auto& projected = state.projected;
-
-
-    const auto q_dim = config->n_heads * config->head_dim;
-    const auto kv_dim = config->n_kv_heads * config->head_dim;
-
-    rmsnorm_gpu(norm_buffer, x, attn_norm_.data , config->norm_eps, config->dim);
-    matmul_gpu(q, norm_buffer, wq_.data, q_dim, config->dim);
-    matmul_gpu(k, norm_buffer, wk_.data, kv_dim, config->dim);
-    matmul_gpu(v, norm_buffer, wv_.data, kv_dim, config->dim);
-
-    qk_norm_rope_and_update_cache(
-        q,
-        k,
-        v,
-        k_,
-        v_,
-        q_norm_.data,
-        k_norm_.data,
-        config->n_heads,
-        config->n_kv_heads,
-        config->head_dim,
-        pos,
-        kv_pos,
-        config->norm_eps,
-        config->rope_theta,
-        config->rotary_dim
-    );
-
-    // Keep sink tokens at a constant relative distance after the ring buffer fills.
-    rotate_sink_tokens(
-        k_,
-        static_cast<size_t>(num_sink),
-        static_cast<size_t>(kv_dim),
-        config->head_dim,
-        config->rope_theta,
-        config->rotary_dim
-    );
-
-    attn_gpu(
-        attn_output,
-        attn_scores,
-        q,
-        k_,
-        v_,
-        config->head_dim,
-        config->n_heads,
-        config->n_kv_heads,
-        kv_len,
-        config->max_seq_len
-    );
-
-    matmul_gpu(projected, attn_output, wo_.data, config->dim, q_dim);
-    add_gpu(x, projected, config->dim);
-
-    rmsnorm_gpu(norm_buffer, x, mlp_norm_.data, config->norm_eps, config->dim);
-    ffn_gpu(
-        projected,
-        state.lin1,
-        state.lin2,
-        norm_buffer,
-        w1_.data,
-        w2_.data,
-        w3_.data,
-        config->hidden_dim,
-        config->dim
-    );
-    add_gpu(x, projected, config->dim);
 }

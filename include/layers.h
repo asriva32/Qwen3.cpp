@@ -14,9 +14,8 @@ class Block {
 friend class Model;
 
 public:
-    void ForwardGPU(float* x, int pos, int num_sink, int kv_pos, int kv_len, State &state);
     void ForwardCPU(float* x, size_t num_tokens, int pos, State& state);
-    void ForwardPrefillGPU(float* x, size_t num_tokens, int pos, State& state);
+    void ForwardGPU(float* x, size_t num_tokens, int pos, State& state);
     
     explicit Block(Config* config, Device device);
     ~Block();
