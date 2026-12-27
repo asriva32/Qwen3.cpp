@@ -10,8 +10,7 @@ class Block {
 friend class Model;
 
 public:
-    void ForwardCPU(float* x, size_t num_tokens, int pos, State& state);
-    void ForwardGPU(float* x, size_t num_tokens, int pos, State& state);
+    void Forward(float* x, size_t num_tokens, int pos, State& state);
 
     Block(Config* config, Backend& backend);
 

@@ -53,8 +53,7 @@ public:
 
 private:
     void InitializeInference(const ModelFile& file, int context_length);
-    void ForwardCPU(const std::span<const std::int32_t> tokens, int pos, State &state);
-    void ForwardGPU(const std::span<const std::int32_t> tokens, int pos, State &state);
+    void Forward(const std::span<const std::int32_t> tokens, int pos, State &state);
 
     std::shared_ptr<Config> inference_config_;
     int model_max_seq_len_ = 0;
@@ -67,7 +66,6 @@ private:
     Buffer hidden_state_;
     Buffer normalized_state_;
     Buffer logits_;
-    Device device;
     bool inference_mode_ = false;
 };
 

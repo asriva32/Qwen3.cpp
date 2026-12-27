@@ -98,8 +98,7 @@ auto Model::CopyLogits() const -> std::vector<float> {
 Model::Model(const ModelFile& file, int context_length, Device device)
     : inference_config_(std::make_shared<Config>(file.GetConfig())),
       model_max_seq_len_(file.GetConfig().max_seq_len),
-      backend_(CreateBackend(device)),
-      device(device) {
+      backend_(CreateBackend(device)) {
     InitializeInference(file, context_length);
 }
 
@@ -160,9 +159,7 @@ auto Model::InitializeInference(const ModelFile& file, int context_length) -> vo
     inference_mode_ = true;
 }
 
-// -- GPU --
-
-auto Model::ForwardGPU(
+auto Model::Forward(
     std::span<const std::int32_t> tokens,
     int pos,
     State& state
@@ -187,60 +184,7 @@ auto Model::ForwardGPU(
     }
 
     for (Block& block : blocks_) {
-        block.ForwardGPU(hidden_state_.Get<float>(), num_tokens, pos, state);
-    }
-
-    backend_->RmsNorm(
-        normalized_state_.Get<float>(),
-        hidden_state_.Get<float>(),
-        final_norm_.Get<bf16>(),
-        config.norm_eps,
-        config.dim,
-        static_cast<int>(num_tokens)
-    );
-    const auto classifier = config.tie_word_embeddings
-        ? embedding_.Get<bf16>()
-        : output_.Get<bf16>();
-    const auto* last_hidden =
-        normalized_state_.Get<float>() + static_cast<size_t>(num_tokens - 1) * config.dim;
-    backend_->Matmul(
-        logits_.Get<float>(),
-        last_hidden,
-        classifier,
-        config.vocab_size,
-        config.dim,
-        1
-    );
-}
-
-// -- CPU --
-
-auto Model::ForwardCPU(
-    std::span<const std::int32_t> tokens,
-    int pos,
-    State& state
-) -> void {
-    const auto num_tokens = tokens.size();
-    const auto& config = GetInferenceConfig();
-
-    const auto start = static_cast<size_t>(pos);
-    const auto context_length = static_cast<size_t>(config.max_seq_len);
-    if (start > context_length || num_tokens > context_length - start) {
-        throw std::out_of_range("Prefill chunk exceeds maximum context length");
-    }
-
-    for (auto t{0uz}; t < num_tokens; ++t) {
-        const auto token = tokens[t];
-        CheckTokenId(token, config.vocab_size);
-        const auto* embedding_row =
-            embedding_.Get<bf16>() + static_cast<size_t>(token) * config.dim;
-        auto* destination =
-            hidden_state_.Get<float>() + static_cast<size_t>(t) * config.dim;
-        backend_->Embedding(destination, embedding_row, config.dim);
-    }
-
-    for (Block& block : blocks_) {
-        block.ForwardCPU(hidden_state_.Get<float>(), num_tokens, pos, state);
+        block.Forward(hidden_state_.Get<float>(), num_tokens, pos, state);
     }
 
     backend_->RmsNorm(
@@ -299,12 +243,7 @@ auto Model::Generate(
         const auto batch_tokens = tokens.subspan(
             i, std::min(batch_size, prompt_tokens.size() - i));
 
-        // branch predictor should deal with this
-        if (device == Device::CPU) {
-            ForwardCPU(batch_tokens, static_cast<int>(i), state);
-        } else {
-            ForwardGPU(batch_tokens, static_cast<int>(i), state);
-        }
+        Forward(batch_tokens, static_cast<int>(i), state);
     }
     backend_->Synchronize();
     const auto prefill_end = std::chrono::steady_clock::now();
@@ -346,11 +285,7 @@ auto Model::Generate(
                 " tokens; use a larger --context-length"
             );
         }
-        if (device == Device::CPU) {
-            ForwardCPU(std::span(&token, 1), pos++, state);
-        } else {
-            ForwardGPU(std::span(&token, 1), pos++, state);
-        }
+        Forward(std::span(&token, 1), pos++, state);
     }
     const auto decode_end = std::chrono::steady_clock::now();
     result.stats.generated_tokens = result.tokens.size();
