@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
-#include "layers.h"
+#include "cpu_kernels.h"
 
 namespace {
 auto Reduce(__m256 value) -> float {
@@ -82,127 +82,6 @@ auto RmsNormHelper(
 
 }
 
-}
-
-// Transformer Block
-Block::Block(Config* config, Device device) : config(config), device_(device) {
-    if (config == nullptr) {
-        throw std::invalid_argument("Block config must not be null");
-    }
-
-    const size_t cache_elements =
-        static_cast<size_t>(config->max_seq_len) *
-        static_cast<size_t>(config->n_kv_heads) *
-        static_cast<size_t>(config->head_dim);
-
-    if (device_ == Device::CPU) {
-        k_ = new std::bfloat16_t[cache_elements];
-        v_ = new std::bfloat16_t[cache_elements];
-    } else {
-        const size_t cache_bytes = cache_elements * sizeof(std::bfloat16_t);
-        k_ = static_cast<std::bfloat16_t*>(allocate_cuda_zeroed(cache_bytes));
-        v_ = static_cast<std::bfloat16_t*>(allocate_cuda_zeroed(cache_bytes));
-    }
-}
-
-Block::~Block() {
-    Release();
-}
-
-Block::Block(Block&& other) noexcept {
-    TakeOwnership(other);
-}
-
-auto Block::operator=(Block&& other) noexcept -> Block& {
-    if (this != &other) {
-        Release();
-        TakeOwnership(other);
-    }
-    return *this;
-}
-
-auto Block::Release() noexcept -> void {
-    const auto release = [this](auto*& pointer) {
-        if (device_ == Device::CPU) {
-            delete[] pointer;
-        } else {
-            free_cuda(pointer);
-        }
-        pointer = nullptr;
-    };
-
-    release(k_);
-    release(v_);
-    release(attn_norm_.data);
-    release(q_norm_.data);
-    release(k_norm_.data);
-    release(wq_.data);
-    release(wk_.data);
-    release(wv_.data);
-    release(wo_.data);
-    release(mlp_norm_.data);
-    release(w1_.data);
-    release(w2_.data);
-    release(w3_.data);
-
-    attn_norm_.size = 0;
-    q_norm_.size = 0;
-    k_norm_.size = 0;
-    wq_.size = 0;
-    wk_.size = 0;
-    wv_.size = 0;
-    wo_.size = 0;
-    mlp_norm_.size = 0;
-    w1_.size = 0;
-    w2_.size = 0;
-    w3_.size = 0;
-    config = nullptr;
-}
-
-auto Block::TakeOwnership(Block& other) noexcept -> void {
-    const auto take = [](auto*& destination, auto*& source) {
-        destination = source;
-        source = nullptr;
-    };
-    const auto take_weight = [&take](WeightTensor& destination,
-                                     WeightTensor& source) {
-        destination = source;
-        source = {};
-    };
-
-    take(k_, other.k_);
-    take(v_, other.v_);
-    take_weight(attn_norm_, other.attn_norm_);
-    take_weight(q_norm_, other.q_norm_);
-    take_weight(k_norm_, other.k_norm_);
-    take_weight(wq_, other.wq_);
-    take_weight(wk_, other.wk_);
-    take_weight(wv_, other.wv_);
-    take_weight(wo_, other.wo_);
-    take_weight(mlp_norm_, other.mlp_norm_);
-    take_weight(w1_, other.w1_);
-    take_weight(w2_, other.w2_);
-    take_weight(w3_, other.w3_);
-    config = other.config;
-    other.config = nullptr;
-    device_ = other.device_;
-}
-
-auto Block::ResetCache() -> void {
-    const size_t cache_elements =
-        static_cast<size_t>(config->max_seq_len) *
-        static_cast<size_t>(config->n_kv_heads) *
-        static_cast<size_t>(config->head_dim);
-
-    if (device_ == Device::CPU) {
-        std::fill_n(k_, cache_elements, std::bfloat16_t{});
-        std::fill_n(v_, cache_elements, std::bfloat16_t{});
-    } else {
-        const size_t cache_bytes =
-            cache_elements * sizeof(std::bfloat16_t);
-        zero_cuda(k_, cache_bytes);
-        zero_cuda(v_, cache_bytes);
-    }
 }
 
 // Layers

@@ -72,6 +72,20 @@ int main(int argc, char** argv) {
         prompt.back() = kVocabSize;
         ExpectOutOfRange("bad token at position 129", message,
                          [&] { Generate(path, prompt); });
+#if !QWEN3_HAS_CUDA
+        std::cout << "GPU in a CPU-only build: ";
+        try {
+            Model gpu(path, 256, Device::GPU);
+            std::cout << "FAIL, accepted\n";
+            ++failures;
+        } catch (const std::runtime_error& error) {
+            const std::string expected = "GPU inference is unavailable in this CPU-only build";
+            const bool matches = error.what() == expected;
+            std::cout << (matches ? "ok" : "FAIL, wrong message: " + std::string(error.what()))
+                      << '\n';
+            failures += matches ? 0 : 1;
+        }
+#endif
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

@@ -72,23 +72,26 @@ set_target_properties(qwen3_tokenizer_ffi PROPERTIES
 add_dependencies(qwen3_tokenizer_ffi qwen3_tokenizer_ffi_build)
 
 add_library(qwen3_core STATIC
-    src/backend/layers/layers.cpp
-    src/backend/model/model.cpp
-    src/backend/sampler/sampler.cpp
+    src/backend/backend.cpp
+    src/backend/cpu/cpu_backend.cpp
+    src/backend/cpu/kernels.cpp
     src/format/config.cpp
     src/format/model_file.cpp
     src/format/tokenizer_data.cpp
+    src/model/block.cpp
+    src/model/model.cpp
+    src/model/sampler.cpp
     src/tokenizer/tokenizer.cpp
-    src/backend/inference/inference.cpp
 )
 if(QWEN3_ENABLE_CUDA)
-    target_sources(qwen3_core PRIVATE src/backend/inference/infer.cu)
+    target_sources(qwen3_core PRIVATE
+        src/backend/cuda/cuda_backend.cpp
+        src/backend/cuda/kernels.cu
+    )
     set_target_properties(qwen3_core PROPERTIES
         CUDA_STANDARD 23
         CUDA_STANDARD_REQUIRED ON
     )
-else()
-    target_sources(qwen3_core PRIVATE src/backend/inference/infer_stub.cpp)
 endif()
 target_include_directories(qwen3_core
     PUBLIC
@@ -200,6 +203,18 @@ if(BUILD_TESTING)
         set_tests_properties(qwen3_decode_${device}
             PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
+
+    add_executable(qwen3_backend_tests tests/test_backend.cpp)
+    target_link_libraries(qwen3_backend_tests PRIVATE qwen3_core)
+    if(QWEN3_ENABLE_CUDA)
+        target_sources(qwen3_backend_tests PRIVATE tests/cuda_device_count.cu)
+        set_target_properties(qwen3_backend_tests PROPERTIES
+            CUDA_STANDARD 23
+            CUDA_STANDARD_REQUIRED ON
+        )
+    endif()
+    add_test(NAME qwen3_backend_cuda COMMAND qwen3_backend_tests)
+    set_tests_properties(qwen3_backend_cuda PROPERTIES SKIP_RETURN_CODE 77)
 
     if(QWEN3_ENABLE_CUDA)
         add_executable(qwen3_kernel_tests tests/test_kernels.cu)
