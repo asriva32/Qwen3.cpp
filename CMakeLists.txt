@@ -72,6 +72,9 @@ set_target_properties(qwen3_tokenizer_ffi PROPERTIES
 add_dependencies(qwen3_tokenizer_ffi qwen3_tokenizer_ffi_build)
 
 add_library(qwen3_core STATIC
+    src/backend/backend.cpp
+    src/backend/cpu/cpu_backend.cpp
+    src/backend/cuda/cuda_backend.cpp
     src/backend/layers/layers.cpp
     src/backend/model/model.cpp
     src/backend/sampler/sampler.cpp

@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "cuda_kernels.h"
 #include "layers.h"
 
 namespace {
@@ -18,15 +19,11 @@ bool cuda_backend_available() noexcept {
     return false;
 }
 
-extern "C" void* upload_cuda(void*, size_t) {
+extern "C" void* upload_cuda(const void*, size_t) {
     ThrowCudaUnavailable();
 }
 
 extern "C" void* allocate_cuda_zeroed(size_t) {
-    ThrowCudaUnavailable();
-}
-
-extern "C" void zero_cuda(void*, size_t) {
     ThrowCudaUnavailable();
 }
 

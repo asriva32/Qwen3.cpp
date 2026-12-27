@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "backend.h"
+#include "cpu_backend.h"
 #include "model.h"
 #include "layers.h"
 #include "sampler.h"
@@ -103,34 +105,94 @@ void TestBlockMoveTransfersCacheOwnership() {
     const std::string config_json =
         R"({"act_type":"silu","arch":"Qwen3ForCausalLM","attention_bias":false,"bos_token_id":1,"dim":4,"dtype":"bf16","eos_token_id":2,"head_dim":2,"hidden_dim":6,"max_seq_len":8,"n_heads":2,"n_kv_heads":1,"n_layers":1,"norm_eps":0.000001,"qk_norm":true,"rope_theta":10000.0,"rotary_dim":2,"tie_word_embeddings":true,"vocab_size":16})";
     Config config(config_json);
-    Block source(&config, Device::CPU);
-    source.ResetCache();
-
+    CpuBackend backend;
+    Block source(&config, backend);
     Block moved(std::move(source));
-    moved.ResetCache();
-
-    Block assigned(&config, Device::CPU);
+    Block assigned(&config, backend);
     assigned = std::move(moved);
-    assigned.ResetCache();
+    if (assigned.GetConfig() != &config) {
+        throw std::runtime_error("Block move assignment lost its config");
+    }
 }
 
 void TestStateMoveTransfersBufferOwnership() {
     const std::string config_json =
         R"({"act_type":"silu","arch":"Qwen3ForCausalLM","attention_bias":false,"bos_token_id":1,"dim":4,"dtype":"bf16","eos_token_id":2,"head_dim":2,"hidden_dim":6,"max_seq_len":8,"n_heads":2,"n_kv_heads":1,"n_layers":1,"norm_eps":0.000001,"qk_norm":true,"rope_theta":10000.0,"rotary_dim":2,"tie_word_embeddings":true,"vocab_size":16})";
     Config config(config_json);
-    State source(&config, Device::CPU);
-    auto* const source_buffer = source.lin1;
+    CpuBackend backend;
+    State source(&config, backend);
+    auto* const source_buffer = source.lin1.Data();
 
     State moved(std::move(source));
-    if (moved.lin1 != source_buffer || source.lin1 != nullptr) {
+    if (moved.lin1.Data() != source_buffer || source.lin1.Data() != nullptr) {
         throw std::runtime_error("State move construction did not transfer ownership");
     }
 
-    State assigned(&config, Device::CPU);
+    State assigned(&config, backend);
     assigned = std::move(moved);
-    if (assigned.lin1 != source_buffer || moved.lin1 != nullptr) {
+    if (assigned.lin1.Data() != source_buffer || moved.lin1.Data() != nullptr) {
         throw std::runtime_error("State move assignment did not transfer ownership");
     }
+}
+
+int buffer_frees = 0;
+
+void CountFree(void* data) {
+    ++buffer_frees;
+    delete static_cast<int*>(data);
+}
+
+void ExpectFrees(int expected, const std::string& when) {
+    if (buffer_frees != expected) {
+        throw std::runtime_error(
+            "Buffer freed " + std::to_string(buffer_frees) + " times " + when +
+            ", expected " + std::to_string(expected)
+        );
+    }
+}
+
+void TestBufferFreesOnce() {
+    {
+        Buffer first(new int(1), sizeof(int), CountFree);
+        Buffer moved(std::move(first));
+        if (first.Data() != nullptr || first.Size() != 0 || moved.Size() != sizeof(int)) {
+            throw std::runtime_error("Buffer move construction did not transfer ownership");
+        }
+        ExpectFrees(0, "after move construction");
+
+        Buffer assigned(new int(2), sizeof(int), CountFree);
+        assigned = std::move(moved);
+        ExpectFrees(1, "after move assignment");
+        if (moved.Data() != nullptr || *assigned.Get<int>() != 1) {
+            throw std::runtime_error("Buffer move assignment did not transfer ownership");
+        }
+
+        Buffer last;
+        last = std::move(assigned);
+        ExpectFrees(1, "after moving into an empty Buffer");
+    }
+    ExpectFrees(2, "after destruction");
+
+    Buffer outlives_backend;
+    {
+        const auto backend = CreateBackend(Device::CPU);
+        outlives_backend = backend->Allocate(64);
+    }
+    outlives_backend.Get<char>()[63] = 1;
+}
+
+void TestGpuUnavailableInCpuOnlyBuild() {
+#if !QWEN3_HAS_CUDA
+    try {
+        (void)CreateBackend(Device::GPU);
+    } catch (const std::runtime_error& error) {
+        if (std::string(error.what()) != "GPU inference is unavailable in this CPU-only build") {
+            throw std::runtime_error(std::string("wrong GPU error: ") + error.what());
+        }
+        return;
+    }
+    throw std::runtime_error("CPU-only build created a GPU backend");
+#endif
 }
 
 void TestConfigParsing() {
@@ -272,6 +334,8 @@ int main() {
         TestConfigParsing();
         TestBatchedMatmulMatchesSequentialMatmul();
         TestRopeUsesAdjacentPairs();
+        TestBufferFreesOnce();
+        TestGpuUnavailableInCpuOnlyBuild();
         TestBlockMoveTransfersCacheOwnership();
         TestStateMoveTransfersBufferOwnership();
         TestGreedySampler();

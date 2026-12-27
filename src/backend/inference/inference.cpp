@@ -27,13 +27,13 @@ auto Block::ForwardGPU(
     const auto batch_size = static_cast<int>(num_tokens);
     // x is [num_tokens, dim]
     // norm_buffer is [num_tokens, dim]
-    auto& q = state.q;
-    auto& k = state.k;
-    auto& v = state.v;
-    auto& norm_buffer = state.norm_buffer;
-    auto& attn_scores = state.attn_scores;
-    auto& attn_output = state.attn_output;
-    auto& projected = state.projected;
+    auto* q = state.q.Get<float>();
+    auto* k = state.k.Get<float>();
+    auto* v = state.v.Get<float>();
+    auto* norm_buffer = state.norm_buffer.Get<float>();
+    auto* attn_scores = state.attn_scores.Get<float>();
+    auto* attn_output = state.attn_output.Get<float>();
+    auto* projected = state.projected.Get<float>();
 
     const auto q_dim = config->n_heads * config->head_dim;
     const auto kv_dim = config->n_kv_heads * config->head_dim;
@@ -41,7 +41,7 @@ auto Block::ForwardGPU(
     rmsnorm_gpu(
         norm_buffer,
         x,
-        attn_norm_.data,
+        attn_norm_.Get<std::bfloat16_t>(),
         config->norm_eps,
         config->dim,
         batch_size
@@ -51,7 +51,7 @@ auto Block::ForwardGPU(
     matmul_gpu(
         q,
         norm_buffer,
-        wq_.data,
+        wq_.Get<std::bfloat16_t>(),
         q_dim,
         config->dim,
         batch_size
@@ -60,7 +60,7 @@ auto Block::ForwardGPU(
     matmul_gpu(
         k,
         norm_buffer,
-        wk_.data,
+        wk_.Get<std::bfloat16_t>(),
         kv_dim,
         config->dim,
         batch_size
@@ -69,7 +69,7 @@ auto Block::ForwardGPU(
     matmul_gpu(
         v,
         norm_buffer,
-        wv_.data,
+        wv_.Get<std::bfloat16_t>(),
         kv_dim,
         config->dim,
         batch_size
@@ -80,10 +80,10 @@ auto Block::ForwardGPU(
         q,
         k,
         v,
-        k_,
-        v_,
-        q_norm_.data,
-        k_norm_.data,
+        k_.Get<std::bfloat16_t>(),
+        v_.Get<std::bfloat16_t>(),
+        q_norm_.Get<std::bfloat16_t>(),
+        k_norm_.Get<std::bfloat16_t>(),
         config->n_heads,
         config->n_kv_heads,
         config->head_dim,
@@ -102,8 +102,8 @@ auto Block::ForwardGPU(
         attn_output,
         attn_scores,
         q,
-        k_,
-        v_,
+        k_.Get<std::bfloat16_t>(),
+        v_.Get<std::bfloat16_t>(),
         config->head_dim,
         config->n_heads,
         config->n_kv_heads,
@@ -117,7 +117,7 @@ auto Block::ForwardGPU(
     matmul_gpu(
         projected,
         attn_output,
-        wo_.data,
+        wo_.Get<std::bfloat16_t>(),
         config->dim,
         q_dim,
         batch_size
@@ -131,7 +131,7 @@ auto Block::ForwardGPU(
     rmsnorm_gpu(
         norm_buffer,
         x,
-        mlp_norm_.data,
+        mlp_norm_.Get<std::bfloat16_t>(),
         config->norm_eps,
         config->dim,
         batch_size
@@ -141,12 +141,12 @@ auto Block::ForwardGPU(
     // batched ffn
     ffn_gpu(
         projected,
-        state.lin1,
-        state.lin2,
+        state.lin1.Get<float>(),
+        state.lin2.Get<float>(),
         norm_buffer,
-        w1_.data,
-        w2_.data,
-        w3_.data,
+        w1_.Get<std::bfloat16_t>(),
+        w2_.Get<std::bfloat16_t>(),
+        w3_.Get<std::bfloat16_t>(),
         config->hidden_dim,
         config->dim,
         batch_size
@@ -181,13 +181,13 @@ auto Block::ForwardCPU(
     const auto batch_size = static_cast<int>(num_tokens);
     // x is [num_tokens, dim]
     // norm_buffer is [num_tokens, dim]
-    auto& q = state.q;
-    auto& k = state.k;
-    auto& v = state.v;
-    auto& norm_buffer = state.norm_buffer;
-    auto& attn_scores = state.attn_scores;
-    auto& attn_output = state.attn_output;
-    auto& projected = state.projected;
+    auto* q = state.q.Get<float>();
+    auto* k = state.k.Get<float>();
+    auto* v = state.v.Get<float>();
+    auto* norm_buffer = state.norm_buffer.Get<float>();
+    auto* attn_scores = state.attn_scores.Get<float>();
+    auto* attn_output = state.attn_output.Get<float>();
+    auto* projected = state.projected.Get<float>();
 
     const auto q_dim = config->n_heads * config->head_dim;
     const auto kv_dim = config->n_kv_heads * config->head_dim;
@@ -195,7 +195,7 @@ auto Block::ForwardCPU(
     rmsnorm_cpu(
         norm_buffer,
         x,
-        attn_norm_.data,
+        attn_norm_.Get<std::bfloat16_t>(),
         config->norm_eps,
         config->dim,
         batch_size
@@ -205,7 +205,7 @@ auto Block::ForwardCPU(
     matmul_cpu(
         q,
         norm_buffer,
-        wq_.data,
+        wq_.Get<std::bfloat16_t>(),
         q_dim,
         config->dim,
         batch_size
@@ -213,7 +213,7 @@ auto Block::ForwardCPU(
     matmul_cpu(
         k,
         norm_buffer,
-        wk_.data,
+        wk_.Get<std::bfloat16_t>(),
         kv_dim,
         config->dim,
         batch_size
@@ -222,7 +222,7 @@ auto Block::ForwardCPU(
     matmul_cpu(
         v,
         norm_buffer,
-        wv_.data,
+        wv_.Get<std::bfloat16_t>(),
         kv_dim,
         config->dim,
         batch_size
@@ -233,7 +233,7 @@ auto Block::ForwardCPU(
     for (size_t t = 0; t < num_tokens; ++t) {
         for (int head = 0; head < config->n_heads; ++head) {
             auto* q_head = q + t * q_dim + head * config->head_dim;
-            rmsnorm_cpu(q_head, q_head, q_norm_.data, config->norm_eps,
+            rmsnorm_cpu(q_head, q_head, q_norm_.Get<std::bfloat16_t>(), config->norm_eps,
                     config->head_dim);
         }
     }
@@ -242,7 +242,7 @@ auto Block::ForwardCPU(
     for (size_t t = 0; t < num_tokens; ++t) {
         for (int head = 0; head < config->n_kv_heads; ++head) {
             auto* k_head = k + t * kv_dim + head * config->head_dim;
-            rmsnorm_cpu(k_head, k_head, k_norm_.data, config->norm_eps,
+            rmsnorm_cpu(k_head, k_head, k_norm_.Get<std::bfloat16_t>(), config->norm_eps,
                     config->head_dim);
         }
     }
@@ -278,8 +278,8 @@ auto Block::ForwardCPU(
         const auto kv_pos = start + t;
         const float* k_token = k + t * kv_dim;
         const float* v_token = v + t * kv_dim;
-        auto* cache_k = k_ + kv_pos * kv_dim;
-        auto* cache_v = v_ + kv_pos * kv_dim;
+        auto* cache_k = k_.Get<std::bfloat16_t>() + kv_pos * kv_dim;
+        auto* cache_v = v_.Get<std::bfloat16_t>() + kv_pos * kv_dim;
 
         for (int i = 0; i < kv_dim; ++i) {
             cache_k[i] = static_cast<std::bfloat16_t>(k_token[i]);
@@ -302,8 +302,8 @@ auto Block::ForwardCPU(
                 attn_output + t * q_dim + head * config->head_dim,
                 attn_scores + (t * config->n_heads + head) * config->max_seq_len,
                 q + t * q_dim + head * config->head_dim,
-                k_ + kv_head * config->head_dim,
-                v_ + kv_head * config->head_dim,
+                k_.Get<std::bfloat16_t>() + kv_head * config->head_dim,
+                v_.Get<std::bfloat16_t>() + kv_head * config->head_dim,
                 config->head_dim,
                 config->n_kv_heads,
                 kv_len
@@ -316,7 +316,7 @@ auto Block::ForwardCPU(
     matmul_cpu(
         projected,
         attn_output,
-        wo_.data,
+        wo_.Get<std::bfloat16_t>(),
         config->dim,
         q_dim,
         batch_size
@@ -335,7 +335,7 @@ auto Block::ForwardCPU(
     rmsnorm_cpu(
         norm_buffer,
         x,
-        mlp_norm_.data,
+        mlp_norm_.Get<std::bfloat16_t>(),
         config->norm_eps,
         config->dim,
         batch_size
@@ -345,12 +345,12 @@ auto Block::ForwardCPU(
     // batched ffn
     ffn_cpu(
         projected,
-        state.lin1,
-        state.lin2,
+        state.lin1.Get<float>(),
+        state.lin2.Get<float>(),
         norm_buffer,
-        w1_.data,
-        w2_.data,
-        w3_.data,
+        w1_.Get<std::bfloat16_t>(),
+        w2_.Get<std::bfloat16_t>(),
+        w3_.Get<std::bfloat16_t>(),
         config->hidden_dim,
         config->dim,
         batch_size

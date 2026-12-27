@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include "cuda_kernels.h"
 #include "layers.h"
 
 inline constexpr int kTileSize = 16;
@@ -38,7 +39,7 @@ extern "C" void set_cuda_device(int device) {
     CUDA_CHECK(cudaSetDevice(device));
 }
 
-extern "C" void* upload_cuda(void* host, size_t size) {
+extern "C" void* upload_cuda(const void* host, size_t size) {
     void* device = nullptr;
     CUDA_CHECK(cudaMalloc(&device, size));
     CUDA_CHECK(cudaMemcpy(device, host, size, cudaMemcpyHostToDevice));
@@ -50,10 +51,6 @@ extern "C" void* allocate_cuda_zeroed(size_t size) {
     CUDA_CHECK(cudaMalloc(&device, size));
     CUDA_CHECK(cudaMemset(device, 0, size));
     return device;
-}
-
-extern "C" void zero_cuda(void* device, size_t size) {
-    CUDA_CHECK(cudaMemset(device, 0, size));
 }
 
 extern "C" void free_cuda(void* device) {

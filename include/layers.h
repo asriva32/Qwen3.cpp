@@ -2,13 +2,9 @@
 #define LAYERS_H
 #include <stdfloat>
 #include <vector>
+#include "backend.h"
 #include "config.h"
 #include "state.h"
-
-struct WeightTensor {
-    size_t size = 0;
-    std::bfloat16_t *data = nullptr;
-};
 
 class Block {
 friend class Model;
@@ -16,40 +12,28 @@ friend class Model;
 public:
     void ForwardCPU(float* x, size_t num_tokens, int pos, State& state);
     void ForwardGPU(float* x, size_t num_tokens, int pos, State& state);
-    
-    explicit Block(Config* config, Device device);
-    ~Block();
 
-    Block(const Block&) = delete;
-    Block& operator=(const Block&) = delete;
-    Block(Block&& other) noexcept;
-    Block& operator=(Block&& other) noexcept;
-
-    void ResetCache();
+    Block(Config* config, Backend& backend);
 
     Config* GetConfig() {
         return config;
     }
 
 private:
-    void Release() noexcept;
-    void TakeOwnership(Block& other) noexcept;
-
-    std::bfloat16_t *k_ = nullptr; // (seq_len, n_kv_heads * head_dim)
-    std::bfloat16_t *v_ = nullptr; // (seq_len, n_kv_heads * head_dim)
-    WeightTensor attn_norm_;
-    WeightTensor q_norm_;
-    WeightTensor k_norm_;
-    WeightTensor wq_;
-    WeightTensor wk_;
-    WeightTensor wv_;
-    WeightTensor wo_;
-    WeightTensor mlp_norm_;
-    WeightTensor w1_;
-    WeightTensor w2_;
-    WeightTensor w3_;
+    Buffer k_; // (seq_len, n_kv_heads * head_dim)
+    Buffer v_; // (seq_len, n_kv_heads * head_dim)
+    Buffer attn_norm_;
+    Buffer q_norm_;
+    Buffer k_norm_;
+    Buffer wq_;
+    Buffer wk_;
+    Buffer wv_;
+    Buffer wo_;
+    Buffer mlp_norm_;
+    Buffer w1_;
+    Buffer w2_;
+    Buffer w3_;
     Config* config = nullptr;
-    Device device_ = Device::CPU;
 };
 // cpu impl
 void  rmsnorm_cpu(float *out, const float *x, const std::bfloat16_t *weights, float eps, int n, int batch_size = 1);

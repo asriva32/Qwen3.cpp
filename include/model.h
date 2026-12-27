@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "backend.h"
 #include "config.h"
 #include "layers.h"
 #include "model_file.h"
@@ -23,7 +24,6 @@ public:
     using TokenCallback = std::function<void(std::int32_t)>;
     explicit Model(const ModelFile& file, int context_length = 512, Device device = Device::CPU);
     explicit Model(const std::string& path, int context_length = 512, Device device = Device::CPU);
-    ~Model();
 
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
@@ -55,18 +55,18 @@ private:
     void InitializeInference(const ModelFile& file, int context_length);
     void ForwardCPU(const std::span<const std::int32_t> tokens, int pos, State &state);
     void ForwardGPU(const std::span<const std::int32_t> tokens, int pos, State &state);
-    void ReleaseInference() noexcept;
 
     std::shared_ptr<Config> inference_config_;
     int model_max_seq_len_ = 0;
+    std::unique_ptr<Backend> backend_;
     std::vector<Block> blocks_;
     using bf16 = std::bfloat16_t;
-    WeightTensor embedding_;
-    WeightTensor final_norm_;
-    WeightTensor output_;
-    float* hidden_state_ = nullptr;
-    float* normalized_state_ = nullptr;
-    float* logits_ = nullptr;
+    Buffer embedding_;
+    Buffer final_norm_;
+    Buffer output_;
+    Buffer hidden_state_;
+    Buffer normalized_state_;
+    Buffer logits_;
     Device device;
     bool inference_mode_ = false;
 };
