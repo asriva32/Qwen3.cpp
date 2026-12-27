@@ -95,15 +95,20 @@ auto Model::CopyLogits() const -> std::vector<float> {
     return logits;
 }
 
-Model::Model(const ModelFile& file, int context_length, Device device)
+Model::Model(const ModelFile& file, int context_length, Device device, bool profile)
     : inference_config_(std::make_shared<Config>(file.GetConfig())),
       model_max_seq_len_(file.GetConfig().max_seq_len),
       backend_(CreateBackend(device)) {
+    if (profile) {
+        auto profiler = std::make_unique<ProfilingBackend>(std::move(backend_));
+        profiler_ = profiler.get();
+        backend_ = std::move(profiler);
+    }
     InitializeInference(file, context_length);
 }
 
-Model::Model(const std::string& path, int context_length, Device device)
-    : Model(ModelFile(path), context_length, device) {}
+Model::Model(const std::string& path, int context_length, Device device, bool profile)
+    : Model(ModelFile(path), context_length, device, profile) {}
 
 auto Model::InitializeInference(const ModelFile& file, int context_length) -> void {
     if (inference_mode_) {
@@ -236,6 +241,10 @@ auto Model::Generate(
     }
     const size_t batch_size = std::min(prompt_tokens.size(), kPrefillBatchSize);
 
+    if (profiler_) {
+        profiler_->Reset();
+        profiler_->BeginPhase(ProfilePhase::Prefill);
+    }
     const auto prefill_start = std::chrono::steady_clock::now();
     State state(&GetInferenceConfig(), *backend_);
     const std::span<const std::int32_t> tokens{prompt_tokens};
@@ -250,6 +259,9 @@ auto Model::Generate(
     result.stats.prefill_seconds =
         std::chrono::duration<double>(prefill_end - prefill_start).count();
 
+    if (profiler_) {
+        profiler_->BeginPhase(ProfilePhase::Decode);
+    }
     const auto decode_start = std::chrono::steady_clock::now();
     Sampler sampler(temperature, seed);
     std::vector<float> host_logits(config.vocab_size);
@@ -288,6 +300,9 @@ auto Model::Generate(
         Forward(std::span(&token, 1), pos++, state);
     }
     const auto decode_end = std::chrono::steady_clock::now();
+    if (profiler_) {
+        profiler_->EndPhase();
+    }
     result.stats.generated_tokens = result.tokens.size();
     result.stats.reached_token_limit =
         !result.stats.stopped_on_eos &&

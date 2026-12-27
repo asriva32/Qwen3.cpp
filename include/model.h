@@ -15,6 +15,7 @@
 #include "config.h"
 #include "block.h"
 #include "model_file.h"
+#include "profiling_backend.h"
 #include "state.h"
 #include "utils.h"
 
@@ -22,8 +23,14 @@
 class Model {
 public:
     using TokenCallback = std::function<void(std::int32_t)>;
-    explicit Model(const ModelFile& file, int context_length = 512, Device device = Device::CPU);
-    explicit Model(const std::string& path, int context_length = 512, Device device = Device::CPU);
+    explicit Model(
+        const ModelFile& file, int context_length = 512,
+        Device device = Device::CPU, bool profile = false
+    );
+    explicit Model(
+        const std::string& path, int context_length = 512,
+        Device device = Device::CPU, bool profile = false
+    );
 
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
@@ -43,6 +50,10 @@ public:
         const TokenCallback& on_token = {}
     );
 
+    const ProfilingBackend* GetProfiler() const noexcept {
+        return profiler_;
+    }
+
     const Config& GetInferenceConfig() const noexcept {
         return *inference_config_;
     }
@@ -58,6 +69,7 @@ private:
     std::shared_ptr<Config> inference_config_;
     int model_max_seq_len_ = 0;
     std::unique_ptr<Backend> backend_;
+    ProfilingBackend* profiler_ = nullptr;
     std::vector<Block> blocks_;
     using bf16 = std::bfloat16_t;
     Buffer embedding_;

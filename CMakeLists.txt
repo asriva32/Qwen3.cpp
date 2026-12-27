@@ -75,6 +75,7 @@ add_library(qwen3_core STATIC
     src/backend/backend.cpp
     src/backend/cpu/cpu_backend.cpp
     src/backend/cpu/kernels.cpp
+    src/backend/profiling_backend.cpp
     src/format/config.cpp
     src/format/model_file.cpp
     src/format/tokenizer_data.cpp
@@ -119,7 +120,8 @@ else()
     message(FATAL_ERROR "Qwen3.cpp currently supports GCC and Clang only")
 endif()
 
-add_executable(qwen3 src/main.cpp)
+add_executable(qwen3 src/main.cpp src/cli/cpu_cores.cpp)
+target_include_directories(qwen3 PRIVATE "${PROJECT_SOURCE_DIR}/src/cli")
 target_link_libraries(qwen3 PRIVATE qwen3_core)
 
 include(CTest)
@@ -154,6 +156,21 @@ if(BUILD_TESTING)
         COMMAND qwen3_tokenizer_tests --token-options
                 "${PROJECT_SOURCE_DIR}/tests/tokenizer/normalized_tokens.qwen3model"
                 "${CMAKE_CURRENT_BINARY_DIR}/token_option.qwen3model")
+
+    add_executable(qwen3_profile_tests tests/test_profile.cpp)
+    target_link_libraries(qwen3_profile_tests PRIVATE qwen3_core)
+    add_test(NAME qwen3_profile_tests
+        COMMAND qwen3_profile_tests "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
+
+    add_executable(qwen3_cpu_cores_tests tests/test_cpu_cores.cpp src/cli/cpu_cores.cpp)
+    target_include_directories(qwen3_cpu_cores_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/cli")
+    add_test(NAME qwen3_cpu_cores_tests
+        COMMAND qwen3_cpu_cores_tests "${CMAKE_CURRENT_BINARY_DIR}/cpu_cores_test")
+
+    add_test(NAME qwen3_cli_thread_default
+        COMMAND ${CMAKE_COMMAND} -DQWEN3=$<TARGET_FILE:qwen3>
+                -DMODEL=${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model
+                -P ${PROJECT_SOURCE_DIR}/tests/cli_thread_default.cmake)
 
     add_test(NAME qwen3_cli_context_limit
         COMMAND ${CMAKE_COMMAND} -DQWEN3=$<TARGET_FILE:qwen3>

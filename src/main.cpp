@@ -1,6 +1,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
+#include <format>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -11,6 +12,7 @@
 
 #include <omp.h>
 
+#include "cpu_cores.h"
 #include "model.h"
 #include "model_file.h"
 #include "sampler.h"
@@ -30,6 +32,7 @@ struct Options {
     int threads = 0;
     bool stop_on_eos = true;
     bool raw_prompt = false;
+    bool profile = false;
 };
 
 void PrintUsage(std::ostream& out) {
@@ -44,9 +47,11 @@ void PrintUsage(std::ostream& out) {
            "  --temperature N     Sampling temperature (default: 0.6)\n"
            "  --seed N            Random seed for reproducible sampling\n"
            "  --greedy            Use deterministic argmax sampling\n"
-           "  --threads N         OpenMP thread count\n"
+           "  --threads N         OpenMP thread count (default: OMP_NUM_THREADS if set,\n"
+           "                      otherwise one per physical core available)\n"
            "  --device DEVICE     Inference device: cpu or gpu (default: cpu)\n"
            "  --no-eos            Ignore EOS and generate exactly --max-tokens\n"
+           "  --profile           Print the time spent in each backend operation\n"
            "  -h, --help          Show this help\n";
 }
 
@@ -113,6 +118,8 @@ Options ParseOptions(int argc, char** argv) {
             options.threads = ParseInteger<int>(value(), option);
         } else if (option == "--no-eos") {
             options.stop_on_eos = false;
+        } else if (option == "--profile") {
+            options.profile = true;
         } else if (option == "--raw") {
             options.raw_prompt = true;
         } else if (option == "--device") {
@@ -144,6 +151,29 @@ Options ParseOptions(int argc, char** argv) {
     return options;
 }
 
+void PrintProfile(
+    std::ostream& out, std::string_view name, const ProfilingBackend& profiler,
+    ProfilePhase phase, double phase_seconds
+) {
+    const double total_ms = phase_seconds * 1000.0;
+    const auto percent = [&](double ms) { return total_ms > 0.0 ? 100.0 * ms / total_ms : 0.0; };
+    out << std::format("\nprofile {}: {:.2f} ms\n", name, total_ms)
+        << std::format("  {:<28}{:>8}{:>12}{:>8}\n", "operation", "calls", "total ms", "%");
+    double covered_ms = 0.0;
+    for (const auto& entry : profiler.Entries(phase)) {
+        const double ms = entry.seconds * 1000.0;
+        covered_ms += ms;
+        out << std::format(
+            "  {:<28}{:>8}{:>12.2f}{:>8.1f}\n", entry.operation, entry.calls, ms, percent(ms)
+        );
+    }
+    const double uncovered_ms = total_ms - covered_ms;
+    out << std::format(
+        "  {:<28}{:>8}{:>12.2f}{:>8.1f}\n",
+        "(outside operations)", "", uncovered_ms, percent(uncovered_ms)
+    );
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -151,13 +181,15 @@ int main(int argc, char** argv) {
     bool printed = false;
     try {
         const Options options = ParseOptions(argc, argv);
-        if (options.threads > 0) {
-            omp_set_num_threads(options.threads);
+        if (const auto threads = ChooseThreadCount(
+                options.threads, std::getenv("OMP_NUM_THREADS"),
+                omp_get_proc_bind() != omp_proc_bind_false, CountUsablePhysicalCores())) {
+            omp_set_num_threads(*threads);
         }
         Device device = (options.device == "gpu" ? Device::GPU : Device::CPU);
         const ModelFile file(options.model_path);
         const Tokenizer tokenizer(file.LoadVocabulary(), file.LoadTokenizerJson());
-        Model model(file, options.context_length, device);
+        Model model(file, options.context_length, device, options.profile);
         const auto prompt_tokens = options.prompt
             ? tokenizer.Encode(
                   options.raw_prompt ? *options.prompt : FormatChatPrompt(*options.prompt)
@@ -185,6 +217,12 @@ int main(int argc, char** argv) {
                   << result.stats.DecodeTokensPerSecond() << " tok/s\n"
                   << "stop_reason: "
                   << (result.stats.stopped_on_eos ? "eos" : "token_limit") << '\n';
+        if (const auto* profiler = model.GetProfiler()) {
+            PrintProfile(std::cout, "prefill", *profiler, ProfilePhase::Prefill,
+                         result.stats.prefill_seconds);
+            PrintProfile(std::cout, "decode", *profiler, ProfilePhase::Decode,
+                         result.stats.decode_seconds);
+        }
     } catch (const std::exception& error) {
         if (generating) {
             if (printed) std::cout << std::endl;
