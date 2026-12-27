@@ -485,7 +485,7 @@ int main() {
         TestMatmul(16, 16, 1);
         TestMatmul(19, 23, 3);
         TestMatmul(7, 33, 17);
-        for (const int batch_size : {2, 16, 17, 127, 128}) {
+        for (const int batch_size : {2, 16, 17, 20, 32, 33, 63, 64, 127, 128}) {
             TestMatmul(64, 64, batch_size);
             TestMatmul(130, 200, batch_size);
             TestMatmul(97, 40, batch_size);
