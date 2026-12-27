@@ -6,6 +6,9 @@ Qwen3.cpp is a C++23 inference engine for Qwen3 dense models
 - Linux or WSL2 on an x86-64 CPU with AVX2 and FMA
 - GCC 14 or newer, or a compatible recent Clang/libstdc++ toolchain
 - CMake 3.20 or newer
+- A Rust toolchain with `cargo` (for example from https://rustup.rs), used to
+  build the tokenizer library in `tokenizer_ffi/`. The first build downloads
+  its crates from crates.io; see below for offline builds
 - An OpenMP development runtime
 - Optional: NVIDIA CUDA Toolkit 13.4 or newer, including an `nvcc` compiler
   with C++23 support, for GPU inference
@@ -36,13 +39,28 @@ cmake --build build/cpu
 ctest --test-dir build/cpu --output-on-failure
 ```
 
+The tokenizer is the Hugging Face `tokenizers` crate (pinned in
+`tokenizer_ffi/Cargo.lock`), built by CMake through cargo. To build without
+network access, vendor the crates once and configure with
+`-DQWEN3_CARGO_OFFLINE=ON`:
+
+```sh
+# With network access, once:
+mkdir -p tokenizer_ffi/.cargo
+cargo vendor --locked --manifest-path tokenizer_ffi/Cargo.toml "$PWD/tokenizer_ffi/vendor" \
+  > tokenizer_ffi/.cargo/config.toml
+# Then, offline:
+cmake -S . -B build/cpu -DCMAKE_BUILD_TYPE=Release -DQWEN3_CARGO_OFFLINE=ON
+```
+
 Add `-DQWEN3_NATIVE_ARCH=ON` to optimize for the build machine. The resulting
 binary may then require CPU features unavailable on other machines.
 
 ## Run inference
 
-The native interface includes a byte-level BPE tokenizer and applies Qwen's
-chat template by default:
+Prompts are encoded by the Hugging Face tokenizers library from the
+tokenizer.json stored in the model file, and Qwen's chat template is applied
+by default:
 
 ```sh
 ./build/cmake/qwen3 \

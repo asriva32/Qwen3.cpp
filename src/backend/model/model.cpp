@@ -31,10 +31,30 @@ auto BuildDeviceArray(float*& a, size_t size, Device device) -> void {
     }
 }
 
+auto CheckTokenId(std::int32_t token, std::int32_t vocab_size) -> void {
+    if (token < 0 || token >= vocab_size) {
+        throw std::out_of_range(
+            "Token id " + std::to_string(token) +
+            " is outside the vocabulary of " + std::to_string(vocab_size) +
+            " tokens"
+        );
+    }
+}
+
 } // namespace
 
 auto Model::GetConfig() const noexcept -> const Config* {
     return inference_config_.get();
+}
+
+auto Model::CopyLogits() const -> std::vector<float> {
+    std::vector<float> logits(inference_config_->vocab_size);
+    if (device == Device::GPU) {
+        download_cuda(logits.data(), logits_, logits.size() * sizeof(float));
+    } else {
+        std::copy_n(logits_, logits.size(), logits.data());
+    }
+    return logits;
 }
 
 auto Model::GetTensorIndex() const noexcept
@@ -47,6 +67,13 @@ auto Model::InitializeInference(int context_length) -> void {
         return;
     }
     auto& config = GetInferenceConfig();
+    if (context_length <= 0 || context_length > model_max_seq_len_) {
+        throw std::out_of_range(
+            "Context length " + std::to_string(context_length) +
+            " must be between 1 and the model maximum of " +
+            std::to_string(model_max_seq_len_)
+        );
+    }
     config.max_seq_len = context_length;
     using bf16 = std::bfloat16_t;
 
@@ -192,9 +219,7 @@ auto Model::PrefillGPU(
 
     for (auto t{0uz}; t < num_tokens; ++t) {
         const auto token = tokens[t];
-        if (token < 0 || token >= config.vocab_size) {
-            throw std::out_of_range("Token id is outside the vocabulary");
-        }
+        CheckTokenId(token, config.vocab_size);
         const auto* embedding_row =
             embedding_.data + static_cast<size_t>(token) * config.dim;
         auto* destination =
@@ -286,7 +311,7 @@ auto Model::PrefillCPU(
 
     for (auto t{0uz}; t < num_tokens; ++t) {
         const auto token = tokens[t];
-        
+        CheckTokenId(token, config.vocab_size);
         const auto* embedding_row =
             embedding_.data + static_cast<size_t>(token) * config.dim;
         auto* destination =
@@ -335,7 +360,14 @@ auto Model::Generate(
     }
     const auto& config = GetInferenceConfig();
     if (prompt_tokens.size() > static_cast<size_t>(config.max_seq_len)) {
-        throw std::out_of_range("Prompt exceeds maximum context length");
+        throw std::out_of_range(
+            "Prompt of " + std::to_string(prompt_tokens.size()) +
+            " tokens exceeds the context length of " +
+            std::to_string(config.max_seq_len) + " tokens; use a larger --context-length"
+        );
+    }
+    for (const auto token : prompt_tokens) {
+        CheckTokenId(token, config.vocab_size);
     }
     const size_t batch_size = std::min(prompt_tokens.size(), kPrefillBatchSize);
 
@@ -400,6 +432,14 @@ auto Model::Generate(
         }
         if (result.tokens.size() == max_generated_tokens) {
             break;
+        }
+        // The sampled token needs a cache slot at pos; past the context there is none.
+        if (pos >= config.max_seq_len) {
+            throw std::out_of_range(
+                "Generation reached the context length of " +
+                std::to_string(config.max_seq_len) +
+                " tokens; use a larger --context-length"
+            );
         }
         if (device == Device::CPU) {
             ForwardTokenCPU(token, pos++, state);    

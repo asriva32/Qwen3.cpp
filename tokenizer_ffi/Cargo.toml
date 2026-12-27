@@ -1,0 +1,17 @@
+[package]
+name = "qwen3_tokenizer_ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "C ABI over the Hugging Face tokenizers crate for Qwen3.cpp"
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
+
+[profile.release]
+# Panics are caught at the C boundary, so unwinding must stay enabled.
+panic = "unwind"

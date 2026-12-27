@@ -146,6 +146,8 @@ Options ParseOptions(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool generating = false;
+    bool printed = false;
     try {
         const Options options = ParseOptions(argc, argv);
         if (options.threads > 0) {
@@ -160,6 +162,7 @@ int main(int argc, char** argv) {
               )
             : options.tokens;
 
+        generating = true;
         const GenerationResult result = model.Generate(
             prompt_tokens,
             options.max_tokens,
@@ -167,6 +170,7 @@ int main(int argc, char** argv) {
             options.temperature,
             options.seed,
             [&](std::int32_t token) {
+                printed = true;
                 std::cout << tokenizer.Token(token) << std::flush;
             }
         );
@@ -180,6 +184,11 @@ int main(int argc, char** argv) {
                   << "stop_reason: "
                   << (result.stats.stopped_on_eos ? "eos" : "token_limit") << '\n';
     } catch (const std::exception& error) {
+        if (generating) {
+            if (printed) std::cout << std::endl;
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
         std::cerr << "error: " << error.what() << '\n';
         PrintUsage(std::cerr);
         return 1;

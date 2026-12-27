@@ -31,6 +31,45 @@ if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
 endif()
 
 find_package(OpenMP REQUIRED COMPONENTS CXX)
+find_package(Threads REQUIRED)
+
+find_program(QWEN3_CARGO cargo HINTS "$ENV{CARGO_HOME}/bin" "$ENV{HOME}/.cargo/bin")
+if(NOT QWEN3_CARGO)
+    message(FATAL_ERROR
+        "cargo was not found. Qwen3.cpp needs a Rust toolchain to build its "
+        "tokenizer (tokenizer_ffi/): install one from https://rustup.rs, or set "
+        "QWEN3_CARGO to the cargo executable."
+    )
+endif()
+option(QWEN3_CARGO_OFFLINE "Build tokenizer_ffi with cargo --offline" OFF)
+set(QWEN3_FFI_DIR "${PROJECT_SOURCE_DIR}/tokenizer_ffi")
+set(QWEN3_FFI_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/tokenizer_ffi")
+set(QWEN3_FFI_LIB "${QWEN3_FFI_TARGET_DIR}/release/libqwen3_tokenizer_ffi.a")
+set(QWEN3_CARGO_FLAGS --release --locked)
+if(QWEN3_CARGO_OFFLINE)
+    list(APPEND QWEN3_CARGO_FLAGS --offline)
+endif()
+add_custom_command(
+    OUTPUT "${QWEN3_FFI_LIB}"
+    COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${QWEN3_FFI_TARGET_DIR}"
+            "${QWEN3_CARGO}" build ${QWEN3_CARGO_FLAGS}
+            --manifest-path "${QWEN3_FFI_DIR}/Cargo.toml"
+    # Picks up tokenizer_ffi/.cargo/config.toml (vendored crates).
+    WORKING_DIRECTORY "${QWEN3_FFI_DIR}"
+    DEPENDS "${QWEN3_FFI_DIR}/Cargo.toml" "${QWEN3_FFI_DIR}/Cargo.lock"
+            "${QWEN3_FFI_DIR}/src/lib.rs"
+    COMMENT "Building tokenizer_ffi (Rust) with cargo"
+    VERBATIM
+)
+add_custom_target(qwen3_tokenizer_ffi_build DEPENDS "${QWEN3_FFI_LIB}")
+add_library(qwen3_tokenizer_ffi STATIC IMPORTED)
+set_target_properties(qwen3_tokenizer_ffi PROPERTIES
+    IMPORTED_LOCATION "${QWEN3_FFI_LIB}"
+    INTERFACE_INCLUDE_DIRECTORIES "${QWEN3_FFI_DIR}/include"
+    # From `cargo rustc -- --print native-static-libs`.
+    INTERFACE_LINK_LIBRARIES "Threads::Threads;${CMAKE_DL_LIBS};m;rt;util;gcc_s"
+)
+add_dependencies(qwen3_tokenizer_ffi qwen3_tokenizer_ffi_build)
 
 add_library(qwen3_core STATIC
     src/backend/layers/layers.cpp
@@ -56,6 +95,8 @@ target_include_directories(qwen3_core
 target_link_libraries(qwen3_core
     PUBLIC
         OpenMP::OpenMP_CXX
+    PRIVATE
+        qwen3_tokenizer_ffi
 )
 target_compile_definitions(qwen3_core
     PUBLIC QWEN3_HAS_CUDA=$<BOOL:${QWEN3_ENABLE_CUDA}>
@@ -81,6 +122,57 @@ if(BUILD_TESTING)
     add_executable(qwen3_tests tests/test_model.cpp)
     target_link_libraries(qwen3_tests PRIVATE qwen3_core)
     add_test(NAME qwen3_tests COMMAND qwen3_tests)
+
+    add_executable(qwen3_validation_tests tests/test_validation.cpp)
+    target_link_libraries(qwen3_validation_tests PRIVATE qwen3_core)
+    add_test(NAME qwen3_validation_tests
+        COMMAND qwen3_validation_tests
+                "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
+
+    add_executable(qwen3_tokenizer_tests tests/test_tokenizer.cpp)
+    target_link_libraries(qwen3_tokenizer_tests PRIVATE qwen3_core)
+    foreach(corpus added_tokens normalized_tokens unicode normalized_unicode)
+        add_test(NAME qwen3_tokenizer_${corpus}
+            COMMAND qwen3_tokenizer_tests
+                    "${PROJECT_SOURCE_DIR}/tests/tokenizer/${corpus}.qwen3model"
+                    "${PROJECT_SOURCE_DIR}/tests/tokenizer/${corpus}.txt")
+    endforeach()
+    add_test(NAME qwen3_tokenizer_token_options
+        COMMAND qwen3_tokenizer_tests --token-options
+                "${PROJECT_SOURCE_DIR}/tests/tokenizer/normalized_tokens.qwen3model"
+                "${CMAKE_CURRENT_BINARY_DIR}/token_option.qwen3model")
+
+    add_test(NAME qwen3_cli_context_limit
+        COMMAND ${CMAKE_COMMAND} -DQWEN3=$<TARGET_FILE:qwen3>
+                -DMODEL=${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model
+                -P ${PROJECT_SOURCE_DIR}/tests/cli_context_limit.cmake)
+
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME qwen3_convert_tests
+            COMMAND Python3::Interpreter -B
+                    "${PROJECT_SOURCE_DIR}/tests/test_convert.py")
+    else()
+        message(STATUS "Python 3 not found; convert.py tests are not registered")
+    endif()
+
+    # The CUDA entry is always registered so that it shows up as skipped.
+    add_executable(qwen3_parity_tests tests/test_parity.cpp)
+    target_link_libraries(qwen3_parity_tests PRIVATE qwen3_core)
+    if(QWEN3_ENABLE_CUDA)
+        target_sources(qwen3_parity_tests PRIVATE tests/cuda_device_count.cu)
+        set_target_properties(qwen3_parity_tests PROPERTIES
+            CUDA_STANDARD 23
+            CUDA_STANDARD_REQUIRED ON
+        )
+    endif()
+    foreach(device cpu cuda)
+        add_test(NAME qwen3_parity_${device}
+            COMMAND qwen3_parity_tests ${device}
+                    "${PROJECT_SOURCE_DIR}/tests/parity")
+        set_tests_properties(qwen3_parity_${device}
+            PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
 
     if(QWEN3_ENABLE_CUDA)
         add_executable(qwen3_kernel_tests tests/test_kernels.cu)

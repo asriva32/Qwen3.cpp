@@ -32,6 +32,8 @@ public:
     Model& operator=(Model&&) = delete;
 
     const Config* GetConfig() const noexcept;
+    // In Generate's on_token callback: the logits that produced that token.
+    std::vector<float> CopyLogits() const;
     const std::unordered_map<std::string, TensorInfo>& GetTensorIndex() const noexcept;
     
     void InitializeInference(int context_length = 512);

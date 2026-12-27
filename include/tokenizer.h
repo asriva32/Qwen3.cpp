@@ -3,21 +3,24 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <utility>
 #include <vector>
 
 class Model;
 
+// Decodes from the model file's token bytes, not the library, so a token that
+// ends inside a character (split emoji) still streams correctly.
 class Tokenizer {
 public:
-    using Merge = std::pair<std::string, std::string>;
-
     explicit Tokenizer(const Model& model);
-    Tokenizer(std::vector<std::string> vocabulary, std::vector<Merge> merges);
+    // vocabulary[id] holds raw bytes, not byte-level BPE strings.
+    Tokenizer(std::vector<std::string> vocabulary, std::string_view tokenizer_json);
+    ~Tokenizer();
+    Tokenizer(Tokenizer&&) noexcept;
+    Tokenizer& operator=(Tokenizer&&) noexcept;
 
     [[nodiscard]] std::vector<std::int32_t> Encode(std::string_view text) const;
     [[nodiscard]] std::string Decode(std::span<const std::int32_t> tokens) const;
@@ -25,18 +28,10 @@ public:
     [[nodiscard]] std::size_t VocabSize() const noexcept;
 
 private:
-    struct PairHash {
-        std::size_t operator()(const Merge& pair) const noexcept;
-    };
-
-    void Initialize(std::vector<Merge> merges);
-    void EncodeOrdinary(std::string_view text, std::vector<std::int32_t>& out) const;
-    void EncodePiece(std::string_view piece, std::vector<std::int32_t>& out) const;
+    struct Library;
 
     std::vector<std::string> vocabulary_;
-    std::unordered_map<std::string, std::int32_t> token_ids_;
-    std::unordered_map<Merge, std::size_t, PairHash> merge_ranks_;
-    std::vector<std::pair<std::string, std::int32_t>> special_tokens_;
+    std::unique_ptr<Library> library_;
 };
 
 [[nodiscard]] std::string FormatChatPrompt(std::string_view prompt);

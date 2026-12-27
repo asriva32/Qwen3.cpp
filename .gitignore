@@ -76,3 +76,6 @@ Qwen3-*/
 *.safetensors
 *.qwen3
 .bench/
+tokenizer_ffi/target/
+tokenizer_ffi/.cargo/
+tokenizer_ffi/vendor/
