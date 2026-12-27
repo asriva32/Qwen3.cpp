@@ -93,6 +93,11 @@ physical core decoded close to the fastest on the PC we tested, but long prompts
 with short replies can run faster with more threads, for example `--threads 20`
 on a 12-core, 24-thread CPU.
 
+`--profile` adds a table after the statistics with the calls, total time and
+share of each backend operation, separately for prompt processing and
+decoding. Matrix multiplications are listed per shape. Profiling synchronizes
+the device around every operation, which can slow down GPU generation.
+
 Run `./build/cmake/qwen3 --help` for all options.
 
 ## Benchmarks

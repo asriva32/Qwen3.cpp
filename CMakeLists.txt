@@ -75,6 +75,7 @@ add_library(qwen3_core STATIC
     src/backend/backend.cpp
     src/backend/cpu/cpu_backend.cpp
     src/backend/cpu/kernels.cpp
+    src/backend/profiling_backend.cpp
     src/format/config.cpp
     src/format/model_file.cpp
     src/format/tokenizer_data.cpp
@@ -155,6 +156,11 @@ if(BUILD_TESTING)
         COMMAND qwen3_tokenizer_tests --token-options
                 "${PROJECT_SOURCE_DIR}/tests/tokenizer/normalized_tokens.qwen3model"
                 "${CMAKE_CURRENT_BINARY_DIR}/token_option.qwen3model")
+
+    add_executable(qwen3_profile_tests tests/test_profile.cpp)
+    target_link_libraries(qwen3_profile_tests PRIVATE qwen3_core)
+    add_test(NAME qwen3_profile_tests
+        COMMAND qwen3_profile_tests "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
 
     add_executable(qwen3_cpu_cores_tests tests/test_cpu_cores.cpp src/cli/cpu_cores.cpp)
     target_include_directories(qwen3_cpu_cores_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/cli")
