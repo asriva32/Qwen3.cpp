@@ -434,6 +434,7 @@ __global__ void softmax_rows_kernel(
         __syncthreads();
     }
     const float maximum = scratch[0];
+    __syncthreads();
 
     float local_sum = 0.0f;
     for (int token = threadIdx.x; token < kv_len; token += blockDim.x) {
