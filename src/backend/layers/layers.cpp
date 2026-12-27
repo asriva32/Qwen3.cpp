@@ -205,35 +205,6 @@ auto Block::ResetCache() -> void {
     }
 }
 
-auto Block::ValidateWeights() const -> void {
-    const auto dim = static_cast<size_t>(config->dim);
-    const auto hidden_dim = static_cast<size_t>(config->hidden_dim);
-    const auto head_dim = static_cast<size_t>(config->head_dim);
-    const auto q_dim = static_cast<size_t>(config->n_heads) * head_dim;
-    const auto kv_dim = static_cast<size_t>(config->n_kv_heads) * head_dim;
-
-    const auto require_size = [](const WeightTensor& weight, size_t expected,
-                                 const char* name) {
-        if (weight.size != expected) {
-            throw std::invalid_argument(
-                std::string("Invalid ") + name + " size: expected " +
-                std::to_string(expected) + ", got " + std::to_string(weight.size));
-        }
-    };
-
-    require_size(attn_norm_, dim, "attn_norm");
-    require_size(q_norm_, head_dim, "q_norm");
-    require_size(k_norm_, head_dim, "k_norm");
-    require_size(wq_, q_dim * dim, "wq");
-    require_size(wk_, kv_dim * dim, "wk");
-    require_size(wv_, kv_dim * dim, "wv");
-    require_size(wo_, dim * q_dim, "wo");
-    require_size(mlp_norm_, dim, "mlp_norm");
-    require_size(w1_, hidden_dim * dim, "w1");
-    require_size(w2_, dim * hidden_dim, "w2");
-    require_size(w3_, hidden_dim * dim, "w3");
-}
-
 // Layers
 
 auto rmsnorm_cpu(

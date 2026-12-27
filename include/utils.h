@@ -86,13 +86,6 @@ constexpr TensorDType ExpectedDType() {
     }
 }
 
-std::vector<std::byte> LoadTensorBytes(
-    const std::string& path,
-    const TensorInfo& info,
-    TensorDType expected_dtype,
-    size_t element_size
-);
-
 enum class Device {
     CPU,
     GPU

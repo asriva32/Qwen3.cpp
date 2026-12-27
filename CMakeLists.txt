@@ -75,8 +75,10 @@ add_library(qwen3_core STATIC
     src/backend/layers/layers.cpp
     src/backend/model/model.cpp
     src/backend/sampler/sampler.cpp
-    src/backend/tokenizer/tokenizer.cpp
-    src/backend/loader.cpp
+    src/format/config.cpp
+    src/format/model_file.cpp
+    src/format/tokenizer_data.cpp
+    src/tokenizer/tokenizer.cpp
     src/backend/inference/inference.cpp
 )
 if(QWEN3_ENABLE_CUDA)
@@ -128,6 +130,14 @@ if(BUILD_TESTING)
     add_test(NAME qwen3_validation_tests
         COMMAND qwen3_validation_tests
                 "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
+
+    add_executable(qwen3_model_file_tests tests/test_model_file.cpp)
+    target_link_libraries(qwen3_model_file_tests PRIVATE qwen3_core)
+    add_test(NAME qwen3_model_file_tests
+        COMMAND qwen3_model_file_tests
+                "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model"
+                "${CMAKE_CURRENT_BINARY_DIR}/model_file_test.qwen3model")
+    set_tests_properties(qwen3_model_file_tests PROPERTIES TIMEOUT 60)
 
     add_executable(qwen3_tokenizer_tests tests/test_tokenizer.cpp)
     target_link_libraries(qwen3_tokenizer_tests PRIVATE qwen3_core)

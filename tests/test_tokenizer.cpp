@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include "model.h"
+#include "model_file.h"
 #include "tokenizer.h"
 
 namespace {
@@ -44,8 +44,8 @@ int CheckTokenOptions(const char* model_path, const char* scratch_path) {
         patched.replace(field + option.size() + 3, 5, "true ");
         std::ofstream(scratch_path, std::ios::binary | std::ios::trunc) << patched;
 
-        const Model model(scratch_path, 1);
-        const Tokenizer tokenizer(model);
+        const ModelFile file(scratch_path);
+        const Tokenizer tokenizer(file.LoadVocabulary(), file.LoadTokenizerJson());
         if (tokenizer.Encode(text) == expected) {
             std::cout << "ok   " << option << '\n';
         } else {
@@ -72,8 +72,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        const Model model(argv[1], 1);
-        const Tokenizer tokenizer(model);
+        const ModelFile file(argv[1]);
+        const Tokenizer tokenizer(file.LoadVocabulary(), file.LoadTokenizerJson());
         std::ifstream in(argv[2]);
         std::string line;
         int cases = 0;

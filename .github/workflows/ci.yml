@@ -40,3 +40,33 @@ jobs:
 
       - name: Check command-line entry point
         run: ./build/cmake/qwen3 --help
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes g++-14
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure
+        env:
+          CC: gcc-14
+          CXX: g++-14
+        run: >
+          cmake -S . -B build/asan -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DQWEN3_ENABLE_CUDA=OFF
+          "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+          "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build/asan --parallel
+
+      - name: Test
+        run: ctest --test-dir build/asan --output-on-failure

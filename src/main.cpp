@@ -12,6 +12,7 @@
 #include <omp.h>
 
 #include "model.h"
+#include "model_file.h"
 #include "sampler.h"
 #include "tokenizer.h"
 
@@ -154,8 +155,9 @@ int main(int argc, char** argv) {
             omp_set_num_threads(options.threads);
         }
         Device device = (options.device == "gpu" ? Device::GPU : Device::CPU);
-        Model model(options.model_path, options.context_length, device);
-        const Tokenizer tokenizer(model);
+        const ModelFile file(options.model_path);
+        const Tokenizer tokenizer(file.LoadVocabulary(), file.LoadTokenizerJson());
+        Model model(file, options.context_length, device);
         const auto prompt_tokens = options.prompt
             ? tokenizer.Encode(
                   options.raw_prompt ? *options.prompt : FormatChatPrompt(*options.prompt)

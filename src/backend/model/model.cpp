@@ -2,6 +2,12 @@
 #include "sampler.h"
 #include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -31,6 +37,69 @@ auto BuildDeviceArray(float*& a, size_t size, Device device) -> void {
     }
 }
 
+auto DTypeName(TensorDType dtype) -> std::string_view {
+    switch (dtype) {
+        case TensorDType::Float32:
+            return "f32";
+        case TensorDType::BFloat16:
+            return "bf16";
+        case TensorDType::UInt8:
+            return "u8";
+        case TensorDType::Int32:
+            return "i32";
+    }
+    return "unknown";
+}
+
+auto CheckWeights(const ModelFile& file) -> void {
+    const auto& config = file.GetConfig();
+    const auto dim = static_cast<size_t>(config.dim);
+    const auto hidden_dim = static_cast<size_t>(config.hidden_dim);
+    const auto head_dim = static_cast<size_t>(config.head_dim);
+    const auto q_dim = static_cast<size_t>(config.n_heads) * head_dim;
+    const auto kv_dim = static_cast<size_t>(config.n_kv_heads) * head_dim;
+    const auto vocab_size = static_cast<size_t>(config.vocab_size);
+
+    const auto& tensors = file.GetTensorIndex();
+    const auto require = [&](const std::string& name, const std::vector<size_t>& shape) {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) {
+            throw std::runtime_error("Missing tensor " + name + ", expected shape " +
+                                     FormatShape(shape));
+        }
+        const TensorInfo& info = it->second;
+        if (info.dtype != TensorDType::BFloat16) {
+            throw std::runtime_error("Tensor " + name + " has dtype " +
+                                     std::string(DTypeName(info.dtype)) + ", expected bf16");
+        }
+        if (info.shape != shape) {
+            throw std::runtime_error("Tensor " + name + " has shape " +
+                                     FormatShape(info.shape) + ", expected " +
+                                     FormatShape(shape));
+        }
+    };
+
+    require("model.embed.weight", {vocab_size, dim});
+    require("model.norm.weight", {dim});
+    if (!config.tie_word_embeddings) {
+        require("model.output.weight", {vocab_size, dim});
+    }
+    for (auto layer{0}; layer < config.n_layers; ++layer) {
+        const std::string prefix = "model.layers." + std::to_string(layer);
+        require(prefix + ".attn.norm.weight", {dim});
+        require(prefix + ".attn.q_norm.weight", {head_dim});
+        require(prefix + ".attn.k_norm.weight", {head_dim});
+        require(prefix + ".attn.wq.weight", {q_dim, dim});
+        require(prefix + ".attn.wk.weight", {kv_dim, dim});
+        require(prefix + ".attn.wv.weight", {kv_dim, dim});
+        require(prefix + ".attn.wo.weight", {dim, q_dim});
+        require(prefix + ".mlp.norm.weight", {dim});
+        require(prefix + ".mlp.w1.weight", {hidden_dim, dim});
+        require(prefix + ".mlp.w2.weight", {dim, hidden_dim});
+        require(prefix + ".mlp.w3.weight", {hidden_dim, dim});
+    }
+}
+
 auto CheckTokenId(std::int32_t token, std::int32_t vocab_size) -> void {
     if (token < 0 || token >= vocab_size) {
         throw std::out_of_range(
@@ -57,12 +126,25 @@ auto Model::CopyLogits() const -> std::vector<float> {
     return logits;
 }
 
-auto Model::GetTensorIndex() const noexcept
-    -> const std::unordered_map<std::string, TensorInfo>& {
-    return tensors_;
+Model::Model(const ModelFile& file, int context_length, Device device)
+    : inference_config_(std::make_shared<Config>(file.GetConfig())),
+      model_max_seq_len_(file.GetConfig().max_seq_len),
+      device(device) {
+    if (device == Device::GPU && !cuda_backend_available()) {
+        throw std::runtime_error(
+            "GPU inference is unavailable in this CPU-only build"
+        );
+    }
+    if (device == Device::GPU) {
+        set_cuda_device(0);
+    }
+    InitializeInference(file, context_length);
 }
 
-auto Model::InitializeInference(int context_length) -> void {
+Model::Model(const std::string& path, int context_length, Device device)
+    : Model(ModelFile(path), context_length, device) {}
+
+auto Model::InitializeInference(const ModelFile& file, int context_length) -> void {
     if (inference_mode_) {
         return;
     }
@@ -75,14 +157,15 @@ auto Model::InitializeInference(int context_length) -> void {
         );
     }
     config.max_seq_len = context_length;
+    CheckWeights(file);
     using bf16 = std::bfloat16_t;
 
-    auto embedding  = LoadTensorData<bf16>("model.embed.weight");
-    auto final_norm = LoadTensorData<bf16>("model.norm.weight");
+    auto embedding  = file.LoadTensor<bf16>("model.embed.weight").data;
+    auto final_norm = file.LoadTensor<bf16>("model.norm.weight").data;
     BuildWeightTensor(embedding_, embedding, device);
     BuildWeightTensor(final_norm_, final_norm, device);
     if (!config.tie_word_embeddings) {
-        auto output = LoadTensorData<bf16>("model.output.weight");
+        auto output = file.LoadTensor<bf16>("model.output.weight").data;
         BuildWeightTensor(output_, output, device);
     }
 
@@ -93,17 +176,17 @@ auto Model::InitializeInference(int context_length) -> void {
     for (auto layer{0}; layer < config.n_layers; ++layer) {
         const std::string prefix = "model.layers." + std::to_string(layer);
         Block block(&GetInferenceConfig(), device);
-        auto attn_norm = LoadTensorData<bf16>(prefix + ".attn.norm.weight");
-        auto q_norm    = LoadTensorData<bf16>(prefix + ".attn.q_norm.weight");
-        auto k_norm    = LoadTensorData<bf16>(prefix + ".attn.k_norm.weight");
-        auto wq        = LoadTensorData<bf16>(prefix + ".attn.wq.weight");
-        auto wk        = LoadTensorData<bf16>(prefix + ".attn.wk.weight");
-        auto wv        = LoadTensorData<bf16>(prefix + ".attn.wv.weight");
-        auto wo        = LoadTensorData<bf16>(prefix + ".attn.wo.weight");
-        auto mlp_norm  = LoadTensorData<bf16>(prefix + ".mlp.norm.weight");
-        auto w1        = LoadTensorData<bf16>(prefix + ".mlp.w1.weight");
-        auto w2        = LoadTensorData<bf16>(prefix + ".mlp.w2.weight");
-        auto w3        = LoadTensorData<bf16>(prefix + ".mlp.w3.weight");
+        auto attn_norm = file.LoadTensor<bf16>(prefix + ".attn.norm.weight").data;
+        auto q_norm    = file.LoadTensor<bf16>(prefix + ".attn.q_norm.weight").data;
+        auto k_norm    = file.LoadTensor<bf16>(prefix + ".attn.k_norm.weight").data;
+        auto wq        = file.LoadTensor<bf16>(prefix + ".attn.wq.weight").data;
+        auto wk        = file.LoadTensor<bf16>(prefix + ".attn.wk.weight").data;
+        auto wv        = file.LoadTensor<bf16>(prefix + ".attn.wv.weight").data;
+        auto wo        = file.LoadTensor<bf16>(prefix + ".attn.wo.weight").data;
+        auto mlp_norm  = file.LoadTensor<bf16>(prefix + ".mlp.norm.weight").data;
+        auto w1        = file.LoadTensor<bf16>(prefix + ".mlp.w1.weight").data;
+        auto w2        = file.LoadTensor<bf16>(prefix + ".mlp.w2.weight").data;
+        auto w3        = file.LoadTensor<bf16>(prefix + ".mlp.w3.weight").data;
 
         BuildWeightTensor(block.attn_norm_, attn_norm, device);
         BuildWeightTensor(block.q_norm_, q_norm, device);
@@ -117,10 +200,6 @@ auto Model::InitializeInference(int context_length) -> void {
         BuildWeightTensor(block.w2_, w2, device);
         BuildWeightTensor(block.w3_, w3, device);
         blocks_.push_back(std::move(block));
-    }
-
-    for (const auto& block : blocks_) {
-        block.ValidateWeights();
     }
 
     const auto prefill_capacity = std::min(kPrefillBatchSize, static_cast<size_t>(config.max_seq_len));
