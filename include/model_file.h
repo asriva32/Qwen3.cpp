@@ -17,6 +17,9 @@ public:
     const Config& GetConfig() const noexcept;
     const std::unordered_map<std::string, TensorInfo>& GetTensorIndex() const noexcept;
 
+    std::vector<std::string> LoadVocabulary() const;
+    std::string LoadTokenizerJson() const;
+
     template <SupportedTensorElement T>
     Tensor<T> LoadTensor(const std::string& name) const {
         const TensorInfo& info = GetTensorInfo(name);

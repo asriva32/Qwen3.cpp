@@ -9,13 +9,10 @@
 #include <string_view>
 #include <vector>
 
-class ModelFile;
-
-// Decodes from the model file's token bytes, not the library, so a token that
-// ends inside a character (split emoji) still streams correctly.
+// Decodes from the token bytes, not the library, so a token that ends inside a
+// character (split emoji) still streams correctly.
 class Tokenizer {
 public:
-    explicit Tokenizer(const ModelFile& file);
     // vocabulary[id] holds raw bytes, not byte-level BPE strings.
     Tokenizer(std::vector<std::string> vocabulary, std::string_view tokenizer_json);
     ~Tokenizer();

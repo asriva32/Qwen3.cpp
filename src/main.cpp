@@ -12,6 +12,7 @@
 #include <omp.h>
 
 #include "model.h"
+#include "model_file.h"
 #include "sampler.h"
 #include "tokenizer.h"
 
@@ -155,8 +156,8 @@ int main(int argc, char** argv) {
         }
         Device device = (options.device == "gpu" ? Device::GPU : Device::CPU);
         const ModelFile file(options.model_path);
+        const Tokenizer tokenizer(file.LoadVocabulary(), file.LoadTokenizerJson());
         Model model(file, options.context_length, device);
-        const Tokenizer tokenizer(file);
         const auto prompt_tokens = options.prompt
             ? tokenizer.Encode(
                   options.raw_prompt ? *options.prompt : FormatChatPrompt(*options.prompt)

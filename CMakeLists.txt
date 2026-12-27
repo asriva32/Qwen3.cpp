@@ -75,9 +75,10 @@ add_library(qwen3_core STATIC
     src/backend/layers/layers.cpp
     src/backend/model/model.cpp
     src/backend/sampler/sampler.cpp
-    src/backend/tokenizer/tokenizer.cpp
     src/format/config.cpp
     src/format/model_file.cpp
+    src/format/tokenizer_data.cpp
+    src/tokenizer/tokenizer.cpp
     src/backend/inference/inference.cpp
 )
 if(QWEN3_ENABLE_CUDA)
