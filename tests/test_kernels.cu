@@ -329,15 +329,16 @@ void TestArgmax() {
     }
 }
 
-void TestAttention() {
-    constexpr int batch_size = 2;
-    constexpr int head_dim = 4;
-    constexpr int n_heads = 4;
-    constexpr int n_kv_heads = 2;
-    constexpr int kv_len_start = 2;
-    constexpr int max_seq_len = 4;
-    constexpr int q_dim = n_heads * head_dim;
-    constexpr int kv_dim = n_kv_heads * head_dim;
+void TestAttention(
+    int batch_size,
+    int head_dim,
+    int n_heads,
+    int n_kv_heads,
+    int kv_len_start,
+    int max_seq_len
+) {
+    const int q_dim = n_heads * head_dim;
+    const int kv_dim = n_kv_heads * head_dim;
     const auto q = MakeInput(batch_size * q_dim);
     const auto k = MakeBfloatInput(max_seq_len * kv_dim);
     const auto v = MakeBfloatInput(max_seq_len * kv_dim);
@@ -484,8 +485,15 @@ int main() {
         TestMatmul(16, 16, 1);
         TestMatmul(19, 23, 3);
         TestMatmul(7, 33, 17);
+        for (const int batch_size : {2, 16, 17, 20, 32, 33, 63, 64, 127, 128}) {
+            TestMatmul(64, 64, batch_size);
+            TestMatmul(130, 200, batch_size);
+            TestMatmul(97, 40, batch_size);
+        }
         TestRopeAndCache();
-        TestAttention();
+        TestAttention(2, 4, 4, 2, 2, 4);
+        TestAttention(1, 128, 4, 2, 299, 320);
+        TestAttention(3, 128, 4, 2, 300, 320);
         TestFfnAndAdd();
         TestEmbedding();
         TestArgmax();

@@ -71,6 +71,7 @@ __device__ inline __nv_bfloat16 to_bfloat(float val) {
     return __float2bfloat16(val);
 }
 
+template <int kTokensPerThread, int kOutputsPerThread>
 __global__ void matmul_tiled(
     const float* x,
     const __nv_bfloat16* weights,
@@ -79,41 +80,94 @@ __global__ void matmul_tiled(
     int m,
     int batch_size
 ) {
-    __shared__ float x_tile[kTileSize][kTileSize];
-    __shared__ float weight_tile[kTileSize][kTileSize];
+    constexpr int kTokenTile = kTileSize * kTokensPerThread;
+    constexpr int kOutputTile = kTileSize * kOutputsPerThread;
+    __shared__ float x_tile[kTokenTile][kTileSize + 1];
+    __shared__ float weight_tile[kOutputTile][kTileSize + 1];
 
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
-    const int batch = blockIdx.y * kTileSize + ty;
-    const int output = blockIdx.x * kTileSize + tx;
+    const int first_batch = blockIdx.y * kTokenTile;
+    const int first_output = blockIdx.x * kOutputTile;
 
-    float sum = 0.0f;
+    float sums[kTokensPerThread][kOutputsPerThread] = {};
     for (int tile_start = 0; tile_start < m; tile_start += kTileSize) {
-        const int x_column = tile_start + tx;
-        x_tile[ty][tx] = batch < batch_size && x_column < m
-            ? x[static_cast<size_t>(batch) * m + x_column]
-            : 0.0f;
-
-        const int weight_output = blockIdx.x * kTileSize + ty;
-        const int weight_column = tile_start + tx;
-        weight_tile[tx][ty] = weight_output < n && weight_column < m
-            ? to_float(
-                weights[static_cast<size_t>(weight_output) * m + weight_column]
-            )
-            : 0.0f;
+        const int column = tile_start + tx;
+#pragma unroll
+        for (int i = 0; i < kTokensPerThread; ++i) {
+            const int row = ty + i * kTileSize;
+            const int batch = first_batch + row;
+            x_tile[row][tx] = batch < batch_size && column < m
+                ? x[static_cast<size_t>(batch) * m + column]
+                : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < kOutputsPerThread; ++i) {
+            const int row = ty + i * kTileSize;
+            const int output = first_output + row;
+            weight_tile[row][tx] = output < n && column < m
+                ? to_float(weights[static_cast<size_t>(output) * m + column])
+                : 0.0f;
+        }
 
         __syncthreads();
 
+#pragma unroll
         for (int j = 0; j < kTileSize; ++j) {
-            sum += x_tile[ty][j] * weight_tile[j][tx];
+            float x_values[kTokensPerThread];
+            float weight_values[kOutputsPerThread];
+#pragma unroll
+            for (int b = 0; b < kTokensPerThread; ++b) {
+                x_values[b] = x_tile[ty + b * kTileSize][j];
+            }
+#pragma unroll
+            for (int o = 0; o < kOutputsPerThread; ++o) {
+                weight_values[o] = weight_tile[tx + o * kTileSize][j];
+            }
+#pragma unroll
+            for (int b = 0; b < kTokensPerThread; ++b) {
+#pragma unroll
+                for (int o = 0; o < kOutputsPerThread; ++o) {
+                    sums[b][o] += x_values[b] * weight_values[o];
+                }
+            }
         }
 
         __syncthreads();
     }
 
-    if (batch < batch_size && output < n) {
-        out[static_cast<size_t>(batch) * n + output] = sum;
+#pragma unroll
+    for (int b = 0; b < kTokensPerThread; ++b) {
+        const int batch = first_batch + ty + b * kTileSize;
+#pragma unroll
+        for (int o = 0; o < kOutputsPerThread; ++o) {
+            const int output = first_output + tx + o * kTileSize;
+            if (batch < batch_size && output < n) {
+                out[static_cast<size_t>(batch) * n + output] = sums[b][o];
+            }
+        }
     }
+}
+
+template <int kTokensPerThread, int kOutputsPerThread>
+void launch_matmul_tiled(
+    float* out,
+    const float* x,
+    const __nv_bfloat16* weights,
+    int n,
+    int m,
+    int batch_size
+) {
+    constexpr int kTokenTile = kTileSize * kTokensPerThread;
+    constexpr int kOutputTile = kTileSize * kOutputsPerThread;
+    const dim3 block(kTileSize, kTileSize);
+    const dim3 grid(
+        (n + kOutputTile - 1) / kOutputTile,
+        (batch_size + kTokenTile - 1) / kTokenTile
+    );
+    matmul_tiled<kTokensPerThread, kOutputsPerThread><<<grid, block>>>(
+        x, weights, out, n, m, batch_size
+    );
 }
 
 __global__ void matvec_warp(
@@ -331,14 +385,22 @@ __global__ void attention_scores_kernel(
     const float *query = q + static_cast<size_t>(row) * head_dim;
     float *row_scores = scores + static_cast<size_t>(row) * max_seq_len;
 
-    for (int token = threadIdx.x; token < kv_len; token += blockDim.x) {
+    const int warp_in_block = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+    const int warps = blockDim.x / warpSize;
+    for (int token = warp_in_block; token < kv_len; token += warps) {
         const auto *key = k + static_cast<size_t>(token) * cache_stride +
             kv_head * head_dim;
         float sum = 0.0f;
-        for (int i = 0; i < head_dim; ++i) {
+        for (int i = lane; i < head_dim; i += warpSize) {
             sum += query[i] * to_float(key[i]);
         }
-        row_scores[token] = sum * scale;
+        for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+            sum += __shfl_down_sync(0xffffffff, sum, offset);
+        }
+        if (lane == 0) {
+            row_scores[token] = sum * scale;
+        }
     }
 }
 
@@ -507,31 +569,16 @@ void matmul_gpu(
     int m,
     int batch_size
 ) {
+    const auto* bf16_weights = reinterpret_cast<const __nv_bfloat16*>(weights);
     if (batch_size == 1) {
         constexpr int threads = 256;
         constexpr int outputs_per_block = threads / 32;
         const int blocks = (n + outputs_per_block - 1) / outputs_per_block;
-        matvec_warp<<<blocks, threads>>>(
-            x,
-            reinterpret_cast<const __nv_bfloat16*>(weights),
-            out,
-            n,
-            m
-        );
+        matvec_warp<<<blocks, threads>>>(x, bf16_weights, out, n, m);
+    } else if (batch_size <= 32) {
+        launch_matmul_tiled<2, 2>(out, x, bf16_weights, n, m, batch_size);
     } else {
-        const dim3 block(kTileSize, kTileSize);
-        const dim3 grid(
-            (n + kTileSize - 1) / kTileSize,
-            (batch_size + kTileSize - 1) / kTileSize
-        );
-        matmul_tiled<<<grid, block>>>(
-            x,
-            reinterpret_cast<const __nv_bfloat16*>(weights),
-            out,
-            n,
-            m,
-            batch_size
-        );
+        launch_matmul_tiled<4, 4>(out, x, bf16_weights, n, m, batch_size);
     }
     CUDA_CHECK(cudaGetLastError());
 }
