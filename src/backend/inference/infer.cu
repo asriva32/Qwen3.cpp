@@ -219,45 +219,6 @@ __device__ inline void rotate_rope_pair(
     second = original_first * sine + second * cosine;
 }
 
-__global__ void rotate_sink_tokens_kernel(
-    __nv_bfloat16 *cache_k,
-    size_t num_sink,
-    size_t kv_dim,
-    int head_dim,
-    float rope_theta,
-    int rotary_dim
-) {
-    const auto pair_index =
-        static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const auto pairs_per_head = static_cast<size_t>(rotary_dim / 2);
-    const auto num_kv_heads = kv_dim / static_cast<size_t>(head_dim);
-    const auto pairs_per_sink = num_kv_heads * pairs_per_head;
-    const auto total_pairs = num_sink * pairs_per_sink;
-
-    if (pair_index >= total_pairs) {
-        return;
-    }
-
-    const auto sink = pair_index / pairs_per_sink;
-    const auto pair_in_sink = pair_index % pairs_per_sink;
-    const auto kv_head = pair_in_sink / pairs_per_head;
-    const auto rope_pair = pair_in_sink % pairs_per_head;
-    const auto element = sink * kv_dim + kv_head * static_cast<size_t>(head_dim) + 2 * rope_pair;
-
-    auto first = to_float(cache_k[element]);
-    auto second = to_float(cache_k[element + 1]);
-    rotate_rope_pair(
-        first,
-        second,
-        static_cast<int>(2 * rope_pair),
-        1,
-        rope_theta,
-        rotary_dim
-    );
-    cache_k[element] = to_bfloat(first);
-    cache_k[element + 1] = to_bfloat(second);
-}
-
 __global__ void qk_norm_rope_cache_kernel(
     float *q,
     float *k,
@@ -595,39 +556,6 @@ void rmsnorm_gpu(
     size_t shared_bytes = threads * sizeof(float);
     rmsnorm<<<batch_size, threads, shared_bytes>>>(
         x, reinterpret_cast<const __nv_bfloat16*>(weights), out, eps, n, batch_size);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-// I'm ignoring sink tokens in prefill
-// this is decode only for now
-void rotate_sink_tokens(
-    std::bfloat16_t *cache_k,
-    size_t num_sink,
-    size_t kv_dim,
-    int head_dim,
-    float rope_theta,
-    int rotary_dim
-) {
-    if (num_sink == 0 || rotary_dim == 0) {
-        return;
-    }
-
-    constexpr int threads = 256;
-    const auto num_kv_heads = kv_dim / static_cast<size_t>(head_dim);
-    const auto total_pairs =
-        num_sink * num_kv_heads * static_cast<size_t>(rotary_dim / 2);
-    const auto blocks = static_cast<unsigned int>(
-        (total_pairs + threads - 1) / threads
-    );
-
-    rotate_sink_tokens_kernel<<<blocks, threads>>>(
-        reinterpret_cast<__nv_bfloat16*>(cache_k),
-        num_sink,
-        kv_dim,
-        head_dim,
-        rope_theta,
-        rotary_dim
-    );
     CUDA_CHECK(cudaGetLastError());
 }
 

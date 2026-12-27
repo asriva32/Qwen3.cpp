@@ -184,6 +184,23 @@ if(BUILD_TESTING)
             PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    add_executable(qwen3_decode_tests tests/test_decode.cpp)
+    target_link_libraries(qwen3_decode_tests PRIVATE qwen3_core)
+    if(QWEN3_ENABLE_CUDA)
+        target_sources(qwen3_decode_tests PRIVATE tests/cuda_device_count.cu)
+        set_target_properties(qwen3_decode_tests PROPERTIES
+            CUDA_STANDARD 23
+            CUDA_STANDARD_REQUIRED ON
+        )
+    endif()
+    foreach(device cpu cuda)
+        add_test(NAME qwen3_decode_${device}
+            COMMAND qwen3_decode_tests ${device}
+                    "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
+        set_tests_properties(qwen3_decode_${device}
+            PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+
     if(QWEN3_ENABLE_CUDA)
         add_executable(qwen3_kernel_tests tests/test_kernels.cu)
         set_target_properties(qwen3_kernel_tests PROPERTIES

@@ -242,47 +242,7 @@ auto Model::ReleaseInference() noexcept -> void {
 
 // -- GPU --
 
-auto Model::ForwardTokenGPU(std::int32_t token, int pos, State& state) -> void {
-    const auto& config = GetInferenceConfig();
-
-    const auto* embedding_row =
-        embedding_.data + static_cast<size_t>(token) * config.dim;
-    embedding_gpu(hidden_state_, embedding_row, config.dim);
-
-    constexpr int kAttentionSinks = 4;
-    const auto context_length = config.max_seq_len;
-    const auto num_sink = pos >= context_length
-        ? std::min(kAttentionSinks, context_length - 1)
-        : 0;
-    const auto kv_pos = pos < context_length
-        ? pos
-        : num_sink + (pos - num_sink) % (context_length - num_sink);
-    const auto kv_len = std::min(pos + 1, context_length);
-
-    for (Block& block : blocks_) {
-        block.ForwardGPU(hidden_state_, pos, num_sink, kv_pos, kv_len, state);
-    }
-
-    rmsnorm_gpu(
-        normalized_state_,
-        hidden_state_,
-        final_norm_.data,
-        config.norm_eps,
-        config.dim
-    );
-    const auto classifier = config.tie_word_embeddings
-        ? embedding_.data
-        : output_.data;
-    matmul_gpu(
-        logits_,
-        normalized_state_,
-        classifier,
-        config.vocab_size,
-        config.dim
-    );
-}
-
-auto Model::PrefillGPU(
+auto Model::ForwardGPU(
     std::span<const std::int32_t> tokens,
     int pos,
     State& state
@@ -307,7 +267,7 @@ auto Model::PrefillGPU(
     }
 
     for (Block& block : blocks_) {
-        block.ForwardPrefillGPU(hidden_state_, num_tokens, pos, state);
+        block.ForwardGPU(hidden_state_, num_tokens, pos, state);
     }
 
     rmsnorm_gpu(
@@ -334,47 +294,7 @@ auto Model::PrefillGPU(
 
 // -- CPU --
 
-auto Model::ForwardTokenCPU(std::int32_t token, int pos, State& state) -> void {
-    const auto& config = GetInferenceConfig();
-
-    const auto* embedding_row =
-        embedding_.data + static_cast<size_t>(token) * config.dim;
-    std::copy_n(embedding_row, config.dim, hidden_state_);
-
-    constexpr int kAttentionSinks = 4;
-    const auto context_length = config.max_seq_len;
-    const auto num_sink = pos >= context_length
-        ? std::min(kAttentionSinks, context_length - 1)
-        : 0;
-    const auto kv_pos = pos < context_length
-        ? pos
-        : num_sink + (pos - num_sink) % (context_length - num_sink);
-    const auto kv_len = std::min(pos + 1, context_length);
-
-    for (Block& block : blocks_) {
-        block.ForwardCPU(hidden_state_, pos, num_sink, kv_pos, kv_len, state);
-    }
-
-    rmsnorm_cpu(
-        normalized_state_,
-        hidden_state_,
-        final_norm_.data,
-        config.norm_eps,
-        config.dim
-    );
-    const auto classifier = config.tie_word_embeddings
-        ? embedding_.data
-        : output_.data;
-    matmul_cpu(
-        logits_,
-        normalized_state_,
-        classifier,
-        config.vocab_size,
-        config.dim
-    );
-}
-
-auto Model::PrefillCPU(
+auto Model::ForwardCPU(
     std::span<const std::int32_t> tokens,
     int pos,
     State& state
@@ -399,7 +319,7 @@ auto Model::PrefillCPU(
     }
 
     for (Block& block : blocks_) {
-        block.ForwardPrefillCPU(hidden_state_, num_tokens, pos, state);
+        block.ForwardCPU(hidden_state_, num_tokens, pos, state);
     }
 
     rmsnorm_cpu(
@@ -459,9 +379,9 @@ auto Model::Generate(
 
         // branch predictor should deal with this
         if (device == Device::CPU) {
-            PrefillCPU(batch_tokens, static_cast<int>(i), state); 
+            ForwardCPU(batch_tokens, static_cast<int>(i), state);
         } else {
-            PrefillGPU(batch_tokens, static_cast<int>(i), state);
+            ForwardGPU(batch_tokens, static_cast<int>(i), state);
         }
     }
     if (device == Device::GPU) {
@@ -521,9 +441,9 @@ auto Model::Generate(
             );
         }
         if (device == Device::CPU) {
-            ForwardTokenCPU(token, pos++, state);    
+            ForwardCPU(std::span(&token, 1), pos++, state);
         } else {
-            ForwardTokenGPU(token, pos++, state);
+            ForwardGPU(std::span(&token, 1), pos++, state);
         }
         
     }

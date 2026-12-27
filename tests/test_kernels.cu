@@ -328,38 +328,6 @@ void TestArgmax() {
     }
 }
 
-void TestRotateSinkTokens() {
-    constexpr int num_sink = 2;
-    constexpr int kv_dim = 8;
-    constexpr int head_dim = 4;
-    constexpr int rotary_dim = 4;
-    constexpr float theta = 10000.0f;
-    auto cache = MakeBfloatInput(num_sink * kv_dim);
-    auto expected = BfloatToFloat(cache);
-    for (int sink = 0; sink < num_sink; ++sink) {
-        rope_cpu(
-            expected.data() + sink * kv_dim,
-            kv_dim, head_dim, 1, theta, rotary_dim
-        );
-        for (int i = 0; i < kv_dim; ++i) {
-            expected[sink * kv_dim + i] = static_cast<float>(
-                static_cast<std::bfloat16_t>(expected[sink * kv_dim + i])
-            );
-        }
-    }
-
-    DeviceBuffer<std::uint16_t> device_cache(cache.size());
-    CopyToDevice(device_cache, cache.data(), cache.size());
-    rotate_sink_tokens(
-        reinterpret_cast<std::bfloat16_t*>(device_cache.data()),
-        num_sink, kv_dim, head_dim, theta, rotary_dim
-    );
-    const auto actual = BfloatToFloat(
-        CopyFromDevice(device_cache, cache.size())
-    );
-    ExpectNear(expected, actual, 0.0f, 0.0f, "sink rotation");
-}
-
 void TestAttention() {
     constexpr int batch_size = 2;
     constexpr int head_dim = 4;
@@ -516,7 +484,6 @@ int main() {
         TestMatmul(19, 23, 3);
         TestMatmul(7, 33, 17);
         TestRopeAndCache();
-        TestRotateSinkTokens();
         TestAttention();
         TestFfnAndAdd();
         TestEmbedding();
