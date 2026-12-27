@@ -11,6 +11,7 @@
 
 #include <omp.h>
 
+#include "cpu_cores.h"
 #include "model.h"
 #include "model_file.h"
 #include "sampler.h"
@@ -44,7 +45,8 @@ void PrintUsage(std::ostream& out) {
            "  --temperature N     Sampling temperature (default: 0.6)\n"
            "  --seed N            Random seed for reproducible sampling\n"
            "  --greedy            Use deterministic argmax sampling\n"
-           "  --threads N         OpenMP thread count\n"
+           "  --threads N         OpenMP thread count (default: OMP_NUM_THREADS if set,\n"
+           "                      otherwise one per physical core available)\n"
            "  --device DEVICE     Inference device: cpu or gpu (default: cpu)\n"
            "  --no-eos            Ignore EOS and generate exactly --max-tokens\n"
            "  -h, --help          Show this help\n";
@@ -151,8 +153,10 @@ int main(int argc, char** argv) {
     bool printed = false;
     try {
         const Options options = ParseOptions(argc, argv);
-        if (options.threads > 0) {
-            omp_set_num_threads(options.threads);
+        if (const auto threads = ChooseThreadCount(
+                options.threads, std::getenv("OMP_NUM_THREADS"),
+                omp_get_proc_bind() != omp_proc_bind_false, CountUsablePhysicalCores())) {
+            omp_set_num_threads(*threads);
         }
         Device device = (options.device == "gpu" ? Device::GPU : Device::CPU);
         const ModelFile file(options.model_path);

@@ -83,6 +83,16 @@ Temperature sampling is enabled by default at the Qwen-recommended value of
 The inference device defaults to `cpu`; CUDA-enabled builds also support
 `--device gpu`.
 
+`--threads N` sets the number of CPU threads. Without it, `OMP_NUM_THREADS` is
+used if set; otherwise Qwen3.cpp runs one thread per physical core that the
+process may use, so SMT siblings and CPUs excluded by `taskset` or a cpuset
+are not counted. If OpenMP binds threads to CPUs (`OMP_PROC_BIND`,
+`OMP_PLACES` or `GOMP_CPU_AFFINITY` is set), or the CPU topology cannot be read
+from `/sys/devices/system/cpu`, OpenMP chooses the thread count. One thread per
+physical core decoded close to the fastest on the PC we tested, but long prompts
+with short replies can run faster with more threads, for example `--threads 20`
+on a 12-core, 24-thread CPU.
+
 Run `./build/cmake/qwen3 --help` for all options.
 
 ## Benchmarks
