@@ -18,7 +18,6 @@ struct State {
     Buffer attn_output;
     Buffer projected;
     Buffer attn_scores;
-    Buffer sampled_token;
     size_t batch_capacity = 0;
 
     explicit State(const Config* c, Backend& backend)
@@ -40,7 +39,6 @@ struct State {
         attn_output = allocate(q_dim);
         projected   = allocate(static_cast<size_t>(c->dim));
         attn_scores = allocate(static_cast<size_t>(c->n_heads) * c->max_seq_len);
-        sampled_token = backend.Allocate(sizeof(std::int32_t));
     }
 };
 

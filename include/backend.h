@@ -1,7 +1,9 @@
 #ifndef BACKEND_H
 #define BACKEND_H
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <stdfloat>
 #include "utils.h"
 
 class Buffer {
@@ -46,6 +48,36 @@ public:
     virtual Buffer Upload(const void* host, std::size_t size) = 0;
     virtual void Download(void* host, const void* device, std::size_t size) = 0;
     virtual void Synchronize() = 0;
+
+    virtual void Embedding(float* out, const std::bfloat16_t* row, int dim) = 0;
+    virtual void RmsNorm(
+        float* out, const float* x, const std::bfloat16_t* weight,
+        float eps, int dim, int batch_size
+    ) = 0;
+    virtual void Matmul(
+        float* out, const float* x, const std::bfloat16_t* weight,
+        int n, int m, int batch_size
+    ) = 0;
+    virtual void QkNormRopeAndUpdateCache(
+        float* q, float* k, const float* v,
+        std::bfloat16_t* cache_k, std::bfloat16_t* cache_v,
+        const std::bfloat16_t* q_norm, const std::bfloat16_t* k_norm,
+        int n_heads, int n_kv_heads, int head_dim, int pos,
+        float eps, float theta, int rotary_dim, int batch_size
+    ) = 0;
+    virtual void Attention(
+        float* out, float* scores, const float* q,
+        const std::bfloat16_t* cache_k, const std::bfloat16_t* cache_v,
+        int head_dim, int n_heads, int n_kv_heads, int pos,
+        int max_seq_len, int batch_size
+    ) = 0;
+    virtual void FeedForward(
+        float* out, float* lin1, float* lin2, const float* x,
+        const std::bfloat16_t* w1, const std::bfloat16_t* w2, const std::bfloat16_t* w3,
+        int hidden_dim, int dim, int batch_size
+    ) = 0;
+    virtual void Add(float* destination, const float* source, std::size_t count) = 0;
+    virtual std::int32_t Argmax(const float* values, int count) = 0;
 };
 
 std::unique_ptr<Backend> CreateBackend(Device device);

@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
-#include "layers.h"
+#include "cpu_kernels.h"
 
 namespace {
 auto Reduce(__m256 value) -> float {
@@ -82,21 +82,6 @@ auto RmsNormHelper(
 
 }
 
-}
-
-// Transformer Block
-Block::Block(Config* config, Backend& backend) : config(config) {
-    if (config == nullptr) {
-        throw std::invalid_argument("Block config must not be null");
-    }
-
-    const size_t cache_bytes =
-        static_cast<size_t>(config->max_seq_len) *
-        static_cast<size_t>(config->n_kv_heads) *
-        static_cast<size_t>(config->head_dim) *
-        sizeof(std::bfloat16_t);
-    k_ = backend.Allocate(cache_bytes);
-    v_ = backend.Allocate(cache_bytes);
 }
 
 // Layers

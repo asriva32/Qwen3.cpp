@@ -204,6 +204,18 @@ if(BUILD_TESTING)
             PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    add_executable(qwen3_backend_tests tests/test_backend.cpp)
+    target_link_libraries(qwen3_backend_tests PRIVATE qwen3_core)
+    if(QWEN3_ENABLE_CUDA)
+        target_sources(qwen3_backend_tests PRIVATE tests/cuda_device_count.cu)
+        set_target_properties(qwen3_backend_tests PROPERTIES
+            CUDA_STANDARD 23
+            CUDA_STANDARD_REQUIRED ON
+        )
+    endif()
+    add_test(NAME qwen3_backend_cuda COMMAND qwen3_backend_tests)
+    set_tests_properties(qwen3_backend_cuda PROPERTIES SKIP_RETURN_CODE 77)
+
     if(QWEN3_ENABLE_CUDA)
         add_executable(qwen3_kernel_tests tests/test_kernels.cu)
         set_target_properties(qwen3_kernel_tests PROPERTIES

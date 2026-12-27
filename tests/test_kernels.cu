@@ -9,7 +9,8 @@
 #include <stdfloat>
 #include <string>
 #include <vector>
-#include "layers.h"
+#include "cpu_kernels.h"
+#include "cuda_kernels.h"
 
 namespace {
 

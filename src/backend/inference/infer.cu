@@ -6,7 +6,6 @@
 #include <cuda_runtime.h>
 
 #include "cuda_kernels.h"
-#include "layers.h"
 
 inline constexpr int kTileSize = 16;
 

@@ -183,14 +183,14 @@ auto Model::ForwardGPU(
             embedding_.Get<bf16>() + static_cast<size_t>(token) * config.dim;
         auto* destination =
             hidden_state_.Get<float>() + static_cast<size_t>(t) * config.dim;
-        embedding_gpu(destination, embedding_row, config.dim);
+        backend_->Embedding(destination, embedding_row, config.dim);
     }
 
     for (Block& block : blocks_) {
         block.ForwardGPU(hidden_state_.Get<float>(), num_tokens, pos, state);
     }
 
-    rmsnorm_gpu(
+    backend_->RmsNorm(
         normalized_state_.Get<float>(),
         hidden_state_.Get<float>(),
         final_norm_.Get<bf16>(),
@@ -203,12 +203,13 @@ auto Model::ForwardGPU(
         : output_.Get<bf16>();
     const auto* last_hidden =
         normalized_state_.Get<float>() + static_cast<size_t>(num_tokens - 1) * config.dim;
-    matmul_gpu(
+    backend_->Matmul(
         logits_.Get<float>(),
         last_hidden,
         classifier,
         config.vocab_size,
-        config.dim
+        config.dim,
+        1
     );
 }
 
@@ -235,14 +236,14 @@ auto Model::ForwardCPU(
             embedding_.Get<bf16>() + static_cast<size_t>(token) * config.dim;
         auto* destination =
             hidden_state_.Get<float>() + static_cast<size_t>(t) * config.dim;
-        std::copy_n(embedding_row, config.dim, destination);
+        backend_->Embedding(destination, embedding_row, config.dim);
     }
 
     for (Block& block : blocks_) {
         block.ForwardCPU(hidden_state_.Get<float>(), num_tokens, pos, state);
     }
 
-    rmsnorm_cpu(
+    backend_->RmsNorm(
         normalized_state_.Get<float>(),
         hidden_state_.Get<float>(),
         final_norm_.Get<bf16>(),
@@ -255,12 +256,13 @@ auto Model::ForwardCPU(
         : output_.Get<bf16>();
     const auto* last_hidden =
         normalized_state_.Get<float>() + static_cast<size_t>(num_tokens - 1) * config.dim;
-    matmul_cpu(
+    backend_->Matmul(
         logits_.Get<float>(),
         last_hidden,
         classifier,
         config.vocab_size,
-        config.dim
+        config.dim,
+        1
     );
 }
 
@@ -304,46 +306,26 @@ auto Model::Generate(
             ForwardGPU(batch_tokens, static_cast<int>(i), state);
         }
     }
-    if (device == Device::GPU) {
-        backend_->Synchronize();
-    }
+    backend_->Synchronize();
     const auto prefill_end = std::chrono::steady_clock::now();
     result.stats.prefill_seconds =
         std::chrono::duration<double>(prefill_end - prefill_start).count();
 
     const auto decode_start = std::chrono::steady_clock::now();
     Sampler sampler(temperature, seed);
-    std::vector<float> host_logits;
-    if (device == Device::GPU) {
-        host_logits.resize(config.vocab_size);
-    }
+    std::vector<float> host_logits(config.vocab_size);
     auto pos = static_cast<int>(prompt_tokens.size());
     while (result.tokens.size() < max_generated_tokens) {
         std::int32_t token;
-        if (device == Device::GPU && temperature == 0.0f) {
-            argmax_gpu(
-                state.sampled_token.Get<std::int32_t>(),
-                logits_.Get<float>(),
-                config.vocab_size
-            );
-            backend_->Download(
-                &token,
-                state.sampled_token.Get<std::int32_t>(),
-                sizeof(token)
-            );
+        if (temperature == 0.0f) {
+            token = backend_->Argmax(logits_.Get<float>(), config.vocab_size);
         } else {
-            const float* sampling_logits = logits_.Get<float>();
-            if (device == Device::GPU) {
-                backend_->Download(
-                    host_logits.data(),
-                    logits_.Get<float>(),
-                    host_logits.size() * sizeof(float)
-                );
-                sampling_logits = host_logits.data();
-            }
-            token = sampler.Sample(
-                std::span<const float>(sampling_logits, config.vocab_size)
+            backend_->Download(
+                host_logits.data(),
+                logits_.Get<float>(),
+                host_logits.size() * sizeof(float)
             );
+            token = sampler.Sample(host_logits);
         }
         if (stop_on_eos && token == config.eos_token_id) {
             result.stats.stopped_on_eos = true;
@@ -369,7 +351,6 @@ auto Model::Generate(
         } else {
             ForwardGPU(std::span(&token, 1), pos++, state);
         }
-        
     }
     const auto decode_end = std::chrono::steady_clock::now();
     result.stats.generated_tokens = result.tokens.size();

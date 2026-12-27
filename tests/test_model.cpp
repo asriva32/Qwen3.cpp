@@ -12,6 +12,7 @@
 #include "backend.h"
 #include "cpu_backend.h"
 #include "model.h"
+#include "cpu_kernels.h"
 #include "layers.h"
 #include "sampler.h"
 #include "tokenizer.h"

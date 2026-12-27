@@ -3,7 +3,6 @@
 #include <stdexcept>
 
 #include "cuda_kernels.h"
-#include "layers.h"
 
 namespace {
 
