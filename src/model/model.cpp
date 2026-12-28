@@ -278,6 +278,8 @@ auto Model::Generate(
     Sampler sampler(temperature, seed);
     std::vector<float> host_logits(config.vocab_size);
     auto pos = static_cast<int>(prompt_tokens.size());
+    std::chrono::steady_clock::time_point first_token;
+    std::chrono::steady_clock::time_point last_token;
     launch_ahead_ = device_ == Device::GPU && profiler_ == nullptr && temperature == 0.0f;
     struct Unread {
         Backend& backend;
@@ -308,6 +310,11 @@ auto Model::Generate(
             result.stats.stopped_on_eos = true;
             break;
         }
+        const auto now = std::chrono::steady_clock::now();
+        if (result.tokens.empty()) {
+            first_token = now;
+        }
+        last_token = now;
         result.tokens.push_back(token);
         if (on_token) {
             on_token(token);
@@ -342,5 +349,7 @@ auto Model::Generate(
         result.tokens.size() == max_generated_tokens;
     result.stats.decode_seconds =
         std::chrono::duration<double>(decode_end - decode_start).count();
+    result.stats.first_to_last_token_seconds =
+        std::chrono::duration<double>(last_token - first_token).count();
     return result;
 }

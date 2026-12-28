@@ -215,6 +215,20 @@ void TestDecodeRunsPreparedOperations() {
     }
 }
 
+void TestDecodeRateCountsStepsBetweenTokens() {
+    GenerationStats stats;
+    stats.generated_tokens = 1;
+    stats.decode_seconds = 1.0;
+    if (stats.DecodeTokensPerSecond() != 0.0) {
+        throw std::runtime_error("One token has no decode rate");
+    }
+    stats.generated_tokens = 5;
+    stats.first_to_last_token_seconds = 0.5;
+    if (stats.DecodeTokensPerSecond() != 8.0) {
+        throw std::runtime_error("Decode rate is not (n - 1) / (t_last - t_first)");
+    }
+}
+
 void TestConfigParsing() {
     const std::string metadata =
         R"({"act_type":"silu","arch":"Qwen3ForCausalLM","attention_bias":false,"bos_token_id":1,"dim":16,"dtype":"bf16","eos_token_id":2,"head_dim":8,"hidden_dim":32,"max_seq_len":128,"n_heads":2,"n_kv_heads":1,"n_layers":1,"norm_eps":0.000001,"qk_norm":true,"rope_theta":1000000.0,"rotary_dim":8,"tie_word_embeddings":true,"vocab_size":32})";
@@ -357,6 +371,7 @@ int main() {
         TestBufferFreesOnce();
         TestGpuUnavailableInCpuOnlyBuild();
         TestDecodeRunsPreparedOperations();
+        TestDecodeRateCountsStepsBetweenTokens();
         TestBlockMoveTransfersCacheOwnership();
         TestStateMoveTransfersBufferOwnership();
         TestGreedySampler();

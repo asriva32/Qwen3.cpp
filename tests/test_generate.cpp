@@ -64,6 +64,11 @@ Run Generate(Model& model, const Request& request) {
             throw std::runtime_error("Generate returned tokens that on_token did not see");
         }
         run.stopped_on_eos = result.stats.stopped_on_eos;
+        const auto span = result.stats.first_to_last_token_seconds;
+        if (span < 0.0 || span > result.stats.decode_seconds ||
+            (result.tokens.size() >= 2) != (result.stats.DecodeTokensPerSecond() > 0.0)) {
+            throw std::runtime_error("the first-to-last token time is out of range");
+        }
     } catch (const CallbackError&) {
     } catch (const std::out_of_range& error) {
         if (!std::string(error.what()).contains("context length")) {
