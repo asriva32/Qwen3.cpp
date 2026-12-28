@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cfloat>
+#include <algorithm>
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -283,6 +284,104 @@ __global__ void matvec_warp(
     }
 }
 
+__device__ float warp_dot(const float *x, const __nv_bfloat16 *weight_row, int m, int lane) {
+    float sum = 0.0f;
+    for (int column = lane; column < m; column += warpSize) {
+        sum += x[column] * to_float(weight_row[column]);
+    }
+    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+    }
+    return sum;
+}
+
+__global__ void matvec_add_warp(
+    const float *x,
+    const __nv_bfloat16 *weights,
+    float *out,
+    int n,
+    int m
+) {
+    const int warp_in_block = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+    const int output = blockIdx.x * (blockDim.x / warpSize) + warp_in_block;
+    if (output >= n) {
+        return;
+    }
+    const float sum = warp_dot(x, weights + static_cast<size_t>(output) * m, m, lane);
+    if (lane == 0) {
+        out[output] += sum;
+    }
+}
+
+__global__ void swiglu_warp(
+    const float *x,
+    const __nv_bfloat16 *w1,
+    const __nv_bfloat16 *w3,
+    float *out,
+    int n,
+    int m
+) {
+    const int warp_in_block = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+    const int output = blockIdx.x * (blockDim.x / warpSize) + warp_in_block;
+    if (output >= n) {
+        return;
+    }
+    const auto *gate_row = w1 + static_cast<size_t>(output) * m;
+    const auto *up_row = w3 + static_cast<size_t>(output) * m;
+    float gate = 0.0f;
+    float up = 0.0f;
+    for (int column = lane; column < m; column += warpSize) {
+        const float value = x[column];
+        gate += value * to_float(gate_row[column]);
+        up += value * to_float(up_row[column]);
+    }
+    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+        gate += __shfl_down_sync(0xffffffff, gate, offset);
+        up += __shfl_down_sync(0xffffffff, up, offset);
+    }
+    if (lane == 0) {
+        out[output] = gate / (1.0f + expf(-gate)) * up;
+    }
+}
+
+__global__ void project_qkv_warp(
+    const float *x,
+    const __nv_bfloat16 *wq,
+    const __nv_bfloat16 *wk,
+    const __nv_bfloat16 *wv,
+    float *q,
+    float *k,
+    float *v,
+    int q_dim,
+    int kv_dim,
+    int m
+) {
+    const int warp_in_block = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+    int output = blockIdx.x * (blockDim.x / warpSize) + warp_in_block;
+    const __nv_bfloat16 *weights = wq;
+    float *out = q;
+    if (output >= q_dim) {
+        output -= q_dim;
+        weights = wk;
+        out = k;
+        if (output >= kv_dim) {
+            output -= kv_dim;
+            weights = wv;
+            out = v;
+            if (output >= kv_dim) {
+                return;
+            }
+        }
+    }
+    const float sum = warp_dot(x, weights + static_cast<size_t>(output) * m, m, lane);
+    if (lane == 0) {
+        out[output] = sum;
+    }
+}
+
 __global__
 void rmsnorm(
     const float * x,
@@ -471,10 +570,10 @@ __global__ void attention_scores_kernel(
     const float *query = q + static_cast<size_t>(row) * head_dim;
     float *row_scores = scores + static_cast<size_t>(row) * max_seq_len;
 
-    const int warp_in_block = threadIdx.x / warpSize;
-    const int lane = threadIdx.x % warpSize;
     const int warps = blockDim.x / warpSize;
-    for (int token = warp_in_block; token < kv_len; token += warps) {
+    const int lane = threadIdx.x % warpSize;
+    for (int token = blockIdx.y * warps + threadIdx.x / warpSize; token < kv_len;
+         token += gridDim.y * warps) {
         const auto *key = k + static_cast<size_t>(token) * cache_stride +
             kv_head * head_dim;
         float sum = 0.0f;
@@ -576,6 +675,82 @@ __global__ void attention_output_kernel(
         sum += row_scores[token] * to_float(v[value_index]);
     }
     out[index] = sum;
+}
+
+constexpr int kOutputThreads = 256;
+constexpr int kOutputSlice = 32;
+constexpr int kOutputTile = 128;
+constexpr int kOutputLoads = kOutputTile * kOutputSlice / kOutputThreads;
+
+__global__ void __launch_bounds__(kOutputThreads) attention_output_tiled_kernel(
+    float *out,
+    const float *scores,
+    const __nv_bfloat16 *v,
+    int head_dim,
+    int n_heads,
+    int n_kv_heads,
+    const std::int32_t *start,
+    int max_seq_len,
+    int batch_size
+) {
+    const int slices = (head_dim + kOutputSlice - 1) / kOutputSlice;
+    const int row = blockIdx.x / slices;
+    const int first = (blockIdx.x % slices) * kOutputSlice;
+    const int batch = row / n_heads;
+    if (batch >= batch_size) {
+        return;
+    }
+    const int head = row % n_heads;
+    const int kv_head = head / (n_heads / n_kv_heads);
+    const int kv_len = *start + 1 + batch;
+    const int cache_stride = n_kv_heads * head_dim;
+    const int width = min(kOutputSlice, head_dim - first);
+    const float *row_scores = scores + static_cast<size_t>(row) * max_seq_len;
+    const __nv_bfloat16 *values = v + kv_head * head_dim + first;
+
+    __shared__ float tile_values[kOutputTile][kOutputSlice];
+    __shared__ float tile_scores[kOutputTile];
+    float staged[kOutputLoads];
+    float staged_score = 0.0f;
+    const auto load = [&](int base) {
+        for (int i = 0; i < kOutputLoads; ++i) {
+            const int element = threadIdx.x + i * kOutputThreads;
+            const int token = base + element / kOutputSlice;
+            const int component = element % kOutputSlice;
+            staged[i] = token < kv_len && component < width
+                ? to_float(values[static_cast<size_t>(token) * cache_stride + component])
+                : 0.0f;
+        }
+        if (threadIdx.x < kOutputTile && base + threadIdx.x < kv_len) {
+            staged_score = row_scores[base + threadIdx.x];
+        }
+    };
+
+    float sum = 0.0f;
+    load(0);
+    for (int base = 0; base < kv_len; base += kOutputTile) {
+        __syncthreads();
+        for (int i = 0; i < kOutputLoads; ++i) {
+            const int element = threadIdx.x + i * kOutputThreads;
+            tile_values[element / kOutputSlice][element % kOutputSlice] = staged[i];
+        }
+        if (threadIdx.x < kOutputTile) {
+            tile_scores[threadIdx.x] = staged_score;
+        }
+        __syncthreads();
+        if (base + kOutputTile < kv_len) {
+            load(base + kOutputTile);
+        }
+        if (threadIdx.x < kOutputSlice) {
+            const int count = min(kOutputTile, kv_len - base);
+            for (int token = 0; token < count; ++token) {
+                sum += tile_scores[token] * tile_values[token][threadIdx.x];
+            }
+        }
+    }
+    if (threadIdx.x < width) {
+        out[static_cast<size_t>(row) * head_dim + first + threadIdx.x] = sum;
+    }
 }
 
 __global__ void silu_multiply_kernel(float *first, const float *second, size_t count) {
@@ -773,6 +948,29 @@ void qk_norm_rope_and_update_cache(
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+constexpr int kScoreWarps = 256 / 32;
+
+int attention_score_slots() {
+    static const int slots = [] {
+        int device = 0;
+        int processors = 0;
+        int per_processor = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(
+            &processors, cudaDevAttrMultiProcessorCount, device
+        ));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &per_processor, attention_scores_kernel, kScoreWarps * 32, 0
+        ));
+        return processors * per_processor;
+    }();
+    return slots;
+}
+
+}  // namespace
+
 void attn_gpu(
     float *out,
     float *atth,
@@ -788,7 +986,10 @@ void attn_gpu(
 ) {
     constexpr int threads = 256;
     const int rows = batch_size * n_heads;
-    attention_scores_kernel<<<rows, threads>>>(
+    const int most = (max_seq_len + kScoreWarps - 1) / kScoreWarps;
+    const int spread =
+        batch_size == 1 ? std::clamp(attention_score_slots() / rows, 1, most) : 1;
+    attention_scores_kernel<<<dim3(rows, spread), threads>>>(
         atth,
         q,
         reinterpret_cast<const __nv_bfloat16*>(k),
@@ -804,6 +1005,22 @@ void attn_gpu(
         atth, n_heads, start, max_seq_len, batch_size
     );
     CUDA_CHECK(cudaGetLastError());
+    if (batch_size == 1) {
+        const int slices = (head_dim + kOutputSlice - 1) / kOutputSlice;
+        attention_output_tiled_kernel<<<rows * slices, kOutputThreads>>>(
+            out,
+            atth,
+            reinterpret_cast<const __nv_bfloat16*>(v),
+            head_dim,
+            n_heads,
+            n_kv_heads,
+            start,
+            max_seq_len,
+            batch_size
+        );
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const auto count = static_cast<size_t>(rows) * head_dim;
     const auto blocks = static_cast<unsigned int>((count + threads - 1) / threads);
     attention_output_kernel<<<blocks, threads>>>(
@@ -840,6 +1057,88 @@ void ffn_gpu(
     silu_multiply_kernel<<<blocks, threads>>>(lin1, lin2, count);
     CUDA_CHECK(cudaGetLastError());
     matmul_gpu(out, lin1, w2, dim, hidden_dim, batch_size);
+}
+
+void project_qkv_gpu(
+    float *q,
+    float *k,
+    float *v,
+    const float *x,
+    const std::bfloat16_t *wq,
+    const std::bfloat16_t *wk,
+    const std::bfloat16_t *wv,
+    int q_dim,
+    int kv_dim,
+    int m,
+    int batch_size
+) {
+    if (batch_size != 1) {
+        matmul_gpu(q, x, wq, q_dim, m, batch_size);
+        matmul_gpu(k, x, wk, kv_dim, m, batch_size);
+        matmul_gpu(v, x, wv, kv_dim, m, batch_size);
+        return;
+    }
+    constexpr int threads = 256;
+    constexpr int outputs_per_block = threads / 32;
+    const int outputs = q_dim + 2 * kv_dim;
+    const int blocks = (outputs + outputs_per_block - 1) / outputs_per_block;
+    project_qkv_warp<<<blocks, threads>>>(
+        x, reinterpret_cast<const __nv_bfloat16*>(wq), reinterpret_cast<const __nv_bfloat16*>(wk),
+        reinterpret_cast<const __nv_bfloat16*>(wv), q, k, v, q_dim, kv_dim, m
+    );
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void matmul_add_gpu(
+    float *out,
+    float *scratch,
+    const float *x,
+    const std::bfloat16_t *weights,
+    int n,
+    int m,
+    int batch_size
+) {
+    if (batch_size != 1) {
+        matmul_gpu(scratch, x, weights, n, m, batch_size);
+        add_gpu(out, scratch, static_cast<size_t>(batch_size) * n);
+        return;
+    }
+    constexpr int threads = 256;
+    constexpr int outputs_per_block = threads / 32;
+    const int blocks = (n + outputs_per_block - 1) / outputs_per_block;
+    matvec_add_warp<<<blocks, threads>>>(
+        x, reinterpret_cast<const __nv_bfloat16*>(weights), out, n, m
+    );
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ffn_add_gpu(
+    float *out,
+    float *scratch,
+    float *lin1,
+    float *lin2,
+    const float *x,
+    const std::bfloat16_t *w1,
+    const std::bfloat16_t *w2,
+    const std::bfloat16_t *w3,
+    int hidden_dim,
+    int dim,
+    int batch_size
+) {
+    if (batch_size != 1) {
+        ffn_gpu(scratch, lin1, lin2, x, w1, w2, w3, hidden_dim, dim, batch_size);
+        add_gpu(out, scratch, static_cast<size_t>(batch_size) * dim);
+        return;
+    }
+    constexpr int threads = 256;
+    constexpr int outputs_per_block = threads / 32;
+    const int blocks = (hidden_dim + outputs_per_block - 1) / outputs_per_block;
+    swiglu_warp<<<blocks, threads>>>(
+        x, reinterpret_cast<const __nv_bfloat16*>(w1), reinterpret_cast<const __nv_bfloat16*>(w3),
+        lin1, hidden_dim, dim
+    );
+    CUDA_CHECK(cudaGetLastError());
+    matmul_add_gpu(out, scratch, lin1, w2, dim, hidden_dim, 1);
 }
 
 void add_gpu(float *destination, const float *source, size_t count) {
@@ -920,15 +1219,20 @@ void load_kernels(Kernels... kernels) {
 }  // namespace
 
 extern "C" void load_kernels_cuda() {
+    attention_score_slots();
     load_kernels(
         matmul_tiled<2, 2>,
         matmul_tiled<4, 4>,
         matvec_warp,
+        project_qkv_warp,
+        matvec_add_warp,
+        swiglu_warp,
         rmsnorm,
         qk_norm_rope_cache_kernel,
         attention_scores_kernel,
         softmax_rows_kernel,
         attention_output_kernel,
+        attention_output_tiled_kernel,
         silu_multiply_kernel,
         add_kernel,
         embedding_kernel,

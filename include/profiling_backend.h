@@ -49,6 +49,15 @@ public:
         float* out, const float* x, const std::bfloat16_t* weight,
         int n, int m, int batch_size
     ) override;
+    void MatmulAdd(
+        float* x, float* scratch, const float* in, const std::bfloat16_t* weight,
+        int n, int m, int batch_size
+    ) override;
+    void ProjectQkv(
+        float* q, float* k, float* v, const float* x,
+        const std::bfloat16_t* wq, const std::bfloat16_t* wk, const std::bfloat16_t* wv,
+        int q_dim, int kv_dim, int m, int batch_size
+    ) override;
     void QkNormRopeAndUpdateCache(
         float* q, float* k, const float* v,
         std::bfloat16_t* cache_k, std::bfloat16_t* cache_v,
@@ -63,11 +72,10 @@ public:
         int max_seq_len, int batch_size
     ) override;
     void FeedForward(
-        float* out, float* lin1, float* lin2, const float* x,
+        float* x, float* scratch, float* lin1, float* lin2, const float* in,
         const std::bfloat16_t* w1, const std::bfloat16_t* w2, const std::bfloat16_t* w3,
         int hidden_dim, int dim, int batch_size
     ) override;
-    void Add(float* destination, const float* source, std::size_t count) override;
     void SelectToken(const float* logits, int count) override;
     std::int32_t ReadToken() override;
 

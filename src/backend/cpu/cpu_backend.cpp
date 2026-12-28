@@ -16,6 +16,13 @@ void FreeHost(void* data) {
     std::free(data);
 }
 
+void AddInto(float* destination, const float* source, std::size_t count) {
+    #pragma omp parallel for
+    for (std::size_t i = 0; i < count; ++i) {
+        destination[i] += source[i];
+    }
+}
+
 }  // namespace
 
 auto CpuBackend::Allocate(std::size_t size) -> Buffer {
@@ -77,6 +84,24 @@ auto CpuBackend::Matmul(
     int n, int m, int batch_size
 ) -> void {
     matmul_cpu(out, x, weight, n, m, batch_size);
+}
+
+auto CpuBackend::MatmulAdd(
+    float* x, float* scratch, const float* in, const std::bfloat16_t* weight,
+    int n, int m, int batch_size
+) -> void {
+    matmul_cpu(scratch, in, weight, n, m, batch_size);
+    AddInto(x, scratch, static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(n));
+}
+
+auto CpuBackend::ProjectQkv(
+    float* q, float* k, float* v, const float* x,
+    const std::bfloat16_t* wq, const std::bfloat16_t* wk, const std::bfloat16_t* wv,
+    int q_dim, int kv_dim, int m, int batch_size
+) -> void {
+    matmul_cpu(q, x, wq, q_dim, m, batch_size);
+    matmul_cpu(k, x, wk, kv_dim, m, batch_size);
+    matmul_cpu(v, x, wv, kv_dim, m, batch_size);
 }
 
 auto CpuBackend::QkNormRopeAndUpdateCache(
@@ -163,18 +188,12 @@ auto CpuBackend::Attention(
 }
 
 auto CpuBackend::FeedForward(
-    float* out, float* lin1, float* lin2, const float* x,
+    float* x, float* scratch, float* lin1, float* lin2, const float* in,
     const std::bfloat16_t* w1, const std::bfloat16_t* w2, const std::bfloat16_t* w3,
     int hidden_dim, int dim, int batch_size
 ) -> void {
-    ffn_cpu(out, lin1, lin2, x, w1, w2, w3, hidden_dim, dim, batch_size);
-}
-
-auto CpuBackend::Add(float* destination, const float* source, std::size_t count) -> void {
-    #pragma omp parallel for
-    for (std::size_t i = 0; i < count; ++i) {
-        destination[i] += source[i];
-    }
+    ffn_cpu(scratch, lin1, lin2, in, w1, w2, w3, hidden_dim, dim, batch_size);
+    AddInto(x, scratch, static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(dim));
 }
 
 auto CpuBackend::SelectToken(const float* logits, int count) -> void {

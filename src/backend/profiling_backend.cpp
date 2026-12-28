@@ -119,6 +119,23 @@ auto ProfilingBackend::Matmul(
     Time(std::format("matmul {}x{}", n, m), run);
 }
 
+auto ProfilingBackend::MatmulAdd(
+    float* x, float* scratch, const float* in, const std::bfloat16_t* weight,
+    int n, int m, int batch_size
+) -> void {
+    Time("matmul_add", [&] { inner_->MatmulAdd(x, scratch, in, weight, n, m, batch_size); });
+}
+
+auto ProfilingBackend::ProjectQkv(
+    float* q, float* k, float* v, const float* x,
+    const std::bfloat16_t* wq, const std::bfloat16_t* wk, const std::bfloat16_t* wv,
+    int q_dim, int kv_dim, int m, int batch_size
+) -> void {
+    Time("project_qkv", [&] {
+        inner_->ProjectQkv(q, k, v, x, wq, wk, wv, q_dim, kv_dim, m, batch_size);
+    });
+}
+
 auto ProfilingBackend::QkNormRopeAndUpdateCache(
     float* q, float* k, const float* v,
     std::bfloat16_t* cache_k, std::bfloat16_t* cache_v,
@@ -149,17 +166,13 @@ auto ProfilingBackend::Attention(
 }
 
 auto ProfilingBackend::FeedForward(
-    float* out, float* lin1, float* lin2, const float* x,
+    float* x, float* scratch, float* lin1, float* lin2, const float* in,
     const std::bfloat16_t* w1, const std::bfloat16_t* w2, const std::bfloat16_t* w3,
     int hidden_dim, int dim, int batch_size
 ) -> void {
     Time("feed_forward", [&] {
-        inner_->FeedForward(out, lin1, lin2, x, w1, w2, w3, hidden_dim, dim, batch_size);
+        inner_->FeedForward(x, scratch, lin1, lin2, in, w1, w2, w3, hidden_dim, dim, batch_size);
     });
-}
-
-auto ProfilingBackend::Add(float* destination, const float* source, std::size_t count) -> void {
-    Time("add", [&] { inner_->Add(destination, source, count); });
 }
 
 auto ProfilingBackend::SelectToken(const float* logits, int count) -> void {

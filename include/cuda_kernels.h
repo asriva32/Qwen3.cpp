@@ -30,9 +30,12 @@ extern "C" void destroy_graph_cuda(void* exec);
 
 void  rmsnorm_gpu(float *out, const float *x, const std::bfloat16_t *weights, float eps, int n, int batch_size = 1);
 void  matmul_gpu(float *out, const float *x, const std::bfloat16_t *y, int n, int m, int batch_size = 1);
+void  matmul_add_gpu(float *out, float *scratch, const float *x, const std::bfloat16_t *weights, int n, int m, int batch_size = 1);
+void  project_qkv_gpu(float *q, float *k, float *v, const float *x, const std::bfloat16_t *wq, const std::bfloat16_t *wk, const std::bfloat16_t *wv, int q_dim, int kv_dim, int m, int batch_size = 1);
 void  qk_norm_rope_and_update_cache(float *q, float *k, const float *v, std::bfloat16_t *cache_k, std::bfloat16_t *cache_v, const std::bfloat16_t *q_norm, const std::bfloat16_t *k_norm, int n_heads, int n_kv_heads, int head_dim, const std::int32_t *start, float norm_eps, float theta, int rotary_dim, int batch_size = 1);
 void  ffn_gpu(float *out, float *lin1, float *lin2, const float *x, const std::bfloat16_t *w1, const std::bfloat16_t *w2, const std::bfloat16_t *w3, int hidden_dim, int dim, int batch_size = 1);
 void  attn_gpu(float *out, float *atth, const float *q, const std::bfloat16_t *k, const std::bfloat16_t *v, int head_dim, int n_heads, int n_kv_heads, const std::int32_t *start, int max_seq_len, int batch_size = 1);
+void  ffn_add_gpu(float *out, float *scratch, float *lin1, float *lin2, const float *x, const std::bfloat16_t *w1, const std::bfloat16_t *w2, const std::bfloat16_t *w3, int hidden_dim, int dim, int batch_size = 1);
 void  add_gpu(float *destination, const float *source, size_t count);
 void  embedding_gpu(float *out, const std::bfloat16_t *table, const std::int32_t *tokens, int dim, int batch_size);
 void  argmax_gpu(std::int32_t *out, const float *values, int count);

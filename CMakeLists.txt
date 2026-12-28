@@ -279,6 +279,26 @@ if(BUILD_TESTING)
         target_link_libraries(qwen3_kernel_tests PRIVATE qwen3_core)
         add_test(NAME qwen3_kernel_tests COMMAND qwen3_kernel_tests)
         set_tests_properties(qwen3_kernel_tests PROPERTIES SKIP_RETURN_CODE 77)
+
+        add_executable(qwen3_attention_tests tests/test_attention.cu)
+        set_target_properties(qwen3_attention_tests PROPERTIES
+            CUDA_STANDARD 23
+            CUDA_STANDARD_REQUIRED ON
+        )
+        target_compile_options(qwen3_attention_tests PRIVATE --default-stream=per-thread)
+        target_link_libraries(qwen3_attention_tests PRIVATE qwen3_core)
+        add_test(NAME qwen3_attention_tests COMMAND qwen3_attention_tests)
+        set_tests_properties(qwen3_attention_tests PROPERTIES SKIP_RETURN_CODE 77)
+
+        add_executable(qwen3_fused_tests tests/test_fused.cu)
+        set_target_properties(qwen3_fused_tests PROPERTIES
+            CUDA_STANDARD 23
+            CUDA_STANDARD_REQUIRED ON
+        )
+        target_compile_options(qwen3_fused_tests PRIVATE --default-stream=per-thread)
+        target_link_libraries(qwen3_fused_tests PRIVATE qwen3_core)
+        add_test(NAME qwen3_fused_tests COMMAND qwen3_fused_tests)
+        set_tests_properties(qwen3_fused_tests PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
 

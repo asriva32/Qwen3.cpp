@@ -43,15 +43,16 @@ auto Block::Forward(
     auto* cache_v = v_.Get<std::bfloat16_t>();
     const auto q_dim = config->n_heads * config->head_dim;
     const auto kv_dim = config->n_kv_heads * config->head_dim;
-    const auto residual_count = num_tokens * static_cast<size_t>(config->dim);
 
     backend_->RmsNorm(
         norm_buffer, x, attn_norm_.Get<std::bfloat16_t>(),
         config->norm_eps, config->dim, batch_size
     );
-    backend_->Matmul(q, norm_buffer, wq_.Get<std::bfloat16_t>(), q_dim, config->dim, batch_size);
-    backend_->Matmul(k, norm_buffer, wk_.Get<std::bfloat16_t>(), kv_dim, config->dim, batch_size);
-    backend_->Matmul(v, norm_buffer, wv_.Get<std::bfloat16_t>(), kv_dim, config->dim, batch_size);
+    backend_->ProjectQkv(
+        q, k, v, norm_buffer,
+        wq_.Get<std::bfloat16_t>(), wk_.Get<std::bfloat16_t>(), wv_.Get<std::bfloat16_t>(),
+        q_dim, kv_dim, config->dim, batch_size
+    );
     backend_->QkNormRopeAndUpdateCache(
         q, k, v, cache_k, cache_v,
         q_norm_.Get<std::bfloat16_t>(), k_norm_.Get<std::bfloat16_t>(),
@@ -63,19 +64,17 @@ auto Block::Forward(
         config->head_dim, config->n_heads, config->n_kv_heads,
         config->max_seq_len, batch_size
     );
-    backend_->Matmul(
-        projected, attn_output, wo_.Get<std::bfloat16_t>(), config->dim, q_dim, batch_size
+    backend_->MatmulAdd(
+        x, projected, attn_output, wo_.Get<std::bfloat16_t>(), config->dim, q_dim, batch_size
     );
-    backend_->Add(x, projected, residual_count);
 
     backend_->RmsNorm(
         norm_buffer, x, mlp_norm_.Get<std::bfloat16_t>(),
         config->norm_eps, config->dim, batch_size
     );
     backend_->FeedForward(
-        projected, state.lin1.Get<float>(), state.lin2.Get<float>(), norm_buffer,
+        x, projected, state.lin1.Get<float>(), state.lin2.Get<float>(), norm_buffer,
         w1_.Get<std::bfloat16_t>(), w2_.Get<std::bfloat16_t>(), w3_.Get<std::bfloat16_t>(),
         config->hidden_dim, config->dim, batch_size
     );
-    backend_->Add(x, projected, residual_count);
 }
