@@ -119,6 +119,13 @@ auto ProfilingBackend::Matmul(
     Time(std::format("matmul {}x{}", n, m), run);
 }
 
+auto ProfilingBackend::MatmulAdd(
+    float* x, float* scratch, const float* in, const std::bfloat16_t* weight,
+    int n, int m, int batch_size
+) -> void {
+    Time("matmul_add", [&] { inner_->MatmulAdd(x, scratch, in, weight, n, m, batch_size); });
+}
+
 auto ProfilingBackend::ProjectQkv(
     float* q, float* k, float* v, const float* x,
     const std::bfloat16_t* wq, const std::bfloat16_t* wk, const std::bfloat16_t* wv,

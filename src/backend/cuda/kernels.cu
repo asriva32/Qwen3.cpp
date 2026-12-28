@@ -295,6 +295,25 @@ __device__ float warp_dot(const float *x, const __nv_bfloat16 *weight_row, int m
     return sum;
 }
 
+__global__ void matvec_add_warp(
+    const float *x,
+    const __nv_bfloat16 *weights,
+    float *out,
+    int n,
+    int m
+) {
+    const int warp_in_block = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+    const int output = blockIdx.x * (blockDim.x / warpSize) + warp_in_block;
+    if (output >= n) {
+        return;
+    }
+    const float sum = warp_dot(x, weights + static_cast<size_t>(output) * m, m, lane);
+    if (lane == 0) {
+        out[output] += sum;
+    }
+}
+
 __global__ void project_qkv_warp(
     const float *x,
     const __nv_bfloat16 *wq,
@@ -1038,6 +1057,29 @@ void project_qkv_gpu(
     CUDA_CHECK(cudaGetLastError());
 }
 
+void matmul_add_gpu(
+    float *out,
+    float *scratch,
+    const float *x,
+    const std::bfloat16_t *weights,
+    int n,
+    int m,
+    int batch_size
+) {
+    if (batch_size != 1) {
+        matmul_gpu(scratch, x, weights, n, m, batch_size);
+        add_gpu(out, scratch, static_cast<size_t>(batch_size) * n);
+        return;
+    }
+    constexpr int threads = 256;
+    constexpr int outputs_per_block = threads / 32;
+    const int blocks = (n + outputs_per_block - 1) / outputs_per_block;
+    matvec_add_warp<<<blocks, threads>>>(
+        x, reinterpret_cast<const __nv_bfloat16*>(weights), out, n, m
+    );
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void add_gpu(float *destination, const float *source, size_t count) {
     if (count == 0) {
         return;
@@ -1122,6 +1164,7 @@ extern "C" void load_kernels_cuda() {
         matmul_tiled<4, 4>,
         matvec_warp,
         project_qkv_warp,
+        matvec_add_warp,
         rmsnorm,
         qk_norm_rope_cache_kernel,
         attention_scores_kernel,

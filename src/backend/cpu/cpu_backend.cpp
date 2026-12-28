@@ -79,6 +79,18 @@ auto CpuBackend::Matmul(
     matmul_cpu(out, x, weight, n, m, batch_size);
 }
 
+auto CpuBackend::MatmulAdd(
+    float* x, float* scratch, const float* in, const std::bfloat16_t* weight,
+    int n, int m, int batch_size
+) -> void {
+    matmul_cpu(scratch, in, weight, n, m, batch_size);
+    const auto count = static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(n);
+    #pragma omp parallel for
+    for (std::size_t i = 0; i < count; ++i) {
+        x[i] += scratch[i];
+    }
+}
+
 auto CpuBackend::ProjectQkv(
     float* q, float* k, float* v, const float* x,
     const std::bfloat16_t* wq, const std::bfloat16_t* wk, const std::bfloat16_t* wv,

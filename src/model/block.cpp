@@ -65,10 +65,9 @@ auto Block::Forward(
         config->head_dim, config->n_heads, config->n_kv_heads,
         config->max_seq_len, batch_size
     );
-    backend_->Matmul(
-        projected, attn_output, wo_.Get<std::bfloat16_t>(), config->dim, q_dim, batch_size
+    backend_->MatmulAdd(
+        x, projected, attn_output, wo_.Get<std::bfloat16_t>(), config->dim, q_dim, batch_size
     );
-    backend_->Add(x, projected, residual_count);
 
     backend_->RmsNorm(
         norm_buffer, x, mlp_norm_.Get<std::bfloat16_t>(),

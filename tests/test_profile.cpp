@@ -35,15 +35,14 @@ void AddForwards(
         return;
     }
     const auto layers = static_cast<std::size_t>(config.n_layers);
-    const int q_dim = config.n_heads * config.head_dim;
     counts["rmsnorm"] += forwards * 2 * layers + with_logits;
     counts["project_qkv"] += forwards * layers;
-    counts[MatmulName(config.dim, q_dim)] += forwards * layers;
+    counts["matmul_add"] += forwards * layers;
     counts[MatmulName(config.vocab_size, config.dim)] += with_logits;
     counts["qk_norm_rope_cache"] += forwards * layers;
     counts["attention"] += forwards * layers;
     counts["feed_forward"] += forwards * layers;
-    counts["add"] += forwards * layers * 2;
+    counts["add"] += forwards * layers;
 }
 
 Counts Actual(const ProfilingBackend& profiler, ProfilePhase phase) {

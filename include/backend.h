@@ -72,6 +72,10 @@ public:
         float* out, const float* x, const std::bfloat16_t* weight,
         int n, int m, int batch_size
     ) = 0;
+    virtual void MatmulAdd(
+        float* x, float* scratch, const float* in, const std::bfloat16_t* weight,
+        int n, int m, int batch_size
+    ) = 0;
     virtual void ProjectQkv(
         float* q, float* k, float* v, const float* x,
         const std::bfloat16_t* wq, const std::bfloat16_t* wk, const std::bfloat16_t* wv,

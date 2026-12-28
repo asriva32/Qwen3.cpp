@@ -226,6 +226,25 @@ void TestMatmul(Backends& backends, int n, int m, int batch_size) {
     );
 }
 
+void TestMatmulAdd(Backends& backends, int n, int m, int batch_size) {
+    const size_t count = static_cast<size_t>(batch_size) * n;
+    const auto in = backends.Upload(RandomFloats(static_cast<size_t>(batch_size) * m, -1.0f, 1.0f));
+    const auto weight = backends.Upload(RandomBfloats(static_cast<size_t>(n) * m, -0.1f, 0.1f));
+    const auto x = backends.Upload(RandomFloats(count, -2.0f, 2.0f));
+    const auto scratch = backends.Allocate(count * sizeof(float));
+    RunOnBoth(backends, [&](Backend& backend, auto on) {
+        backend.MatmulAdd(
+            on(x).template Get<float>(), on(scratch).template Get<float>(),
+            on(in).template Get<float>(), on(weight).template Get<std::bfloat16_t>(),
+            n, m, batch_size
+        );
+    });
+    CompareFloats(
+        backends, "matmul_add_" + std::to_string(n) + "x" + std::to_string(m),
+        batch_size, x, count, kMatmul
+    );
+}
+
 void TestProjectQkv(Backends& backends, int q_dim, int kv_dim, int m, int batch_size) {
     const auto rows = static_cast<size_t>(batch_size);
     const auto x = backends.Upload(RandomFloats(rows * m, -1.0f, 1.0f));
@@ -468,6 +487,8 @@ void RunAll() {
         TestMatmul(backends, kDim, kHiddenDim, batch_size);
         TestMatmul(backends, 97, 40, batch_size);
         TestProjectQkv(backends, kHeads * kHeadDim, kKvHeads * kHeadDim, kDim, batch_size);
+        TestMatmulAdd(backends, kDim, kHeads * kHeadDim, batch_size);
+        TestMatmulAdd(backends, 97, 40, batch_size);
         TestProjectQkv(backends, 13, 5, 97, batch_size);
         for (const int pos : {0, 7}) {
             TestQkNormRopeAndUpdateCache(backends, batch_size, pos);

@@ -122,6 +122,20 @@ void CheckProjectQkv(int q_dim, int kv_dim, int m, int batch_size) {
     ++cases;
 }
 
+void CheckMatmulAdd(int n, int m, int batch_size) {
+    const auto rows = static_cast<size_t>(batch_size);
+    const auto residual = Floats(rows * n, 5, 2.0f);
+    const DeviceBuffer<float> x(Floats(rows * m, 6));
+    const Weights w(static_cast<size_t>(n) * m, 7);
+    const DeviceBuffer<float> out(residual), scratch(rows * n);
+    const DeviceBuffer<float> expected(residual), projected(rows * n);
+    matmul_gpu(projected.get(), x.get(), w.get(), n, m, batch_size);
+    add_gpu(expected.get(), projected.get(), rows * n);
+    matmul_add_gpu(out.get(), scratch.get(), x.get(), w.get(), n, m, batch_size);
+    ExpectSame(std::format("matmul_add {}x{} batch {}", n, m, batch_size), out, expected);
+    ++cases;
+}
+
 }  // namespace
 
 int main() {
@@ -138,6 +152,10 @@ int main() {
             CheckProjectQkv(4096, 1024, 2560, batch_size);
             CheckProjectQkv(36, 12, 40, batch_size);
             CheckProjectQkv(13, 5, 97, batch_size);
+            CheckMatmulAdd(1024, 2048, batch_size);
+            CheckMatmulAdd(2560, 4096, batch_size);
+            CheckMatmulAdd(1024, 3072, batch_size);
+            CheckMatmulAdd(97, 40, batch_size);
         }
         std::cout << cases << " fused cases match the separate kernels exactly\n";
     } catch (const std::exception& error) {
