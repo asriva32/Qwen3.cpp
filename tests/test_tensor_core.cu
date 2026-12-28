@@ -1,0 +1,371 @@
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <bit>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <format>
+#include <optional>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "cuda_kernels.h"
+
+namespace {
+
+constexpr int kSkipped = 77;
+// Per output, against a double-precision sum of the same BF16 inputs. Simulating tensor cores
+// that truncate each f32 partial sum gives at most 8.5e-5 on these shapes.
+constexpr double kTolerance = 2e-4;
+
+void Check(cudaError_t error, const char* expression) {
+    if (error != cudaSuccess) {
+        throw std::runtime_error(std::string(expression) + ": " + cudaGetErrorString(error));
+    }
+}
+
+#define CHECK_CUDA(expression) Check((expression), #expression)
+
+template <typename T>
+class DeviceBuffer {
+public:
+    explicit DeviceBuffer(size_t count) : count_(count) {
+        CHECK_CUDA(cudaMalloc(&data_, count * sizeof(T)));
+        CHECK_CUDA(cudaMemset(data_, 0, count * sizeof(T)));
+    }
+    DeviceBuffer(const std::vector<T>& values) : DeviceBuffer(values.size()) {
+        CHECK_CUDA(cudaMemcpy(data_, values.data(), count_ * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    ~DeviceBuffer() { cudaFree(data_); }
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+    T* get() const { return data_; }
+    std::vector<T> Read(size_t count) const {
+        std::vector<T> values(count);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_CUDA(cudaMemcpy(values.data(), data_, count * sizeof(T), cudaMemcpyDeviceToHost));
+        return values;
+    }
+    std::vector<T> Read() const { return Read(count_); }
+
+private:
+    T* data_ = nullptr;
+    size_t count_;
+};
+
+float Value(std::uint64_t index, std::uint64_t seed) {
+    auto x = (index + 1) * 0x9E3779B97F4A7C15ull ^ seed * 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 31;
+    x *= 0x94D049BB133111EBull;
+    x ^= x >> 29;
+    return static_cast<float>(x % 20001) / 10000.0f - 1.0f;
+}
+
+std::vector<float> Floats(size_t count, std::uint64_t seed, float scale = 1.0f) {
+    std::vector<float> values(count);
+    for (size_t i = 0; i < count; ++i) {
+        values[i] = scale * Value(i, seed);
+    }
+    return values;
+}
+
+std::uint16_t RoundBits(float value) {
+    const auto bits = std::bit_cast<std::uint32_t>(value);
+    return static_cast<std::uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float FromBits(std::uint16_t bits) {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16);
+}
+
+std::vector<float> FromBits(const std::vector<std::uint16_t>& bits) {
+    std::vector<float> values(bits.size());
+    std::ranges::transform(bits, values.begin(), [](std::uint16_t b) { return FromBits(b); });
+    return values;
+}
+
+std::vector<std::uint16_t> RoundAll(const std::vector<float>& values) {
+    std::vector<std::uint16_t> bits(values.size());
+    std::ranges::transform(values, bits.begin(), RoundBits);
+    return bits;
+}
+
+class Weights {
+public:
+    // Scaled by 1/sqrt(columns), so outputs stay of order 1 at every width.
+    Weights(int rows, int columns, std::uint64_t seed)
+        : bits_(RoundAll(Floats(
+              static_cast<size_t>(rows) * columns, seed, 3.2f / std::sqrt(static_cast<float>(columns))
+          ))),
+          values_(FromBits(bits_)),
+          device_(bits_) {}
+    const std::bfloat16_t* get() const {
+        return reinterpret_cast<const std::bfloat16_t*>(device_.get());
+    }
+    const std::vector<float>& values() const { return values_; }
+
+private:
+    std::vector<std::uint16_t> bits_;
+    std::vector<float> values_;
+    DeviceBuffer<std::uint16_t> device_;
+};
+
+std::bfloat16_t* AsBf16(const DeviceBuffer<std::uint16_t>& buffer) {
+    return reinterpret_cast<std::bfloat16_t*>(buffer.get());
+}
+
+// out[b][o] = base[b][o] + sum over k of x[b][k] * w[o][k], in double.
+std::vector<double> Reference(
+    const std::vector<float>& x, const std::vector<float>& w, int n, int m, int batch_size,
+    const std::vector<float>* base = nullptr
+) {
+    std::vector<double> out(static_cast<size_t>(batch_size) * n);
+    for (int b = 0; b < batch_size; ++b) {
+        const float* row = x.data() + static_cast<size_t>(b) * m;
+        for (int o = 0; o < n; ++o) {
+            const float* weights = w.data() + static_cast<size_t>(o) * m;
+            double sum = base ? (*base)[static_cast<size_t>(b) * n + o] : 0.0;
+            for (int k = 0; k < m; ++k) {
+                sum += static_cast<double>(row[k]) * weights[k];
+            }
+            out[static_cast<size_t>(b) * n + o] = sum;
+        }
+    }
+    return out;
+}
+
+double worst = 0.0;
+int cases = 0;
+
+void ExpectNear(
+    const std::string& name, const std::vector<float>& actual, const std::vector<double>& expected
+) {
+    double error = 0.0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const double difference = std::fabs(actual[i] - expected[i]);
+        if (!(difference <= kTolerance)) {
+            throw std::runtime_error(std::format(
+                "{}: index {} expected {} got {} (tolerance {})", name, i, expected[i], actual[i],
+                kTolerance
+            ));
+        }
+        error = std::max(error, difference);
+    }
+    worst = std::max(worst, error);
+}
+
+void ExpectBits(
+    const std::string& name, const std::vector<std::uint16_t>& actual,
+    const std::vector<std::uint16_t>& expected
+) {
+    for (size_t i = 0; i < expected.size(); ++i) {
+        if (actual[i] != expected[i]) {
+            throw std::runtime_error(std::format(
+                "{}: index {} expected bits {:#06x} got {:#06x}", name, i, expected[i], actual[i]
+            ));
+        }
+    }
+}
+
+void CheckRound() {
+    auto values = Floats(4099, 20, 3.0f);
+    for (const std::uint32_t bits :
+         {0x3F808000u, 0x3F818000u, 0xBF808000u, 0x3F807FFFu, 0x3F808001u, 0x00000000u, 0x80000000u,
+          0x7F7FFFFFu, 0x00012345u}) {
+        values.push_back(std::bit_cast<float>(bits));
+    }
+    const DeviceBuffer<float> x(values);
+    const DeviceBuffer<std::uint16_t> out(values.size());
+    round_bf16_gpu(AsBf16(out), x.get(), values.size());
+    ExpectBits("round_bf16", out.Read(), RoundAll(values));
+    ++cases;
+}
+
+void CheckMatmul(int n, int m, int batch_size, int offset) {
+    const auto rows = static_cast<size_t>(batch_size);
+    const auto rounded = RoundAll(Floats(rows * m + offset, 21));
+    const DeviceBuffer<std::uint16_t> x(rounded);
+    const Weights w(n, m, 22);
+    const DeviceBuffer<float> out(rows * n);
+    matmul_bf16_gpu(out.get(), AsBf16(x) + offset, w.get(), n, m, batch_size);
+    const auto values = FromBits(rounded);
+    const std::vector<float> inputs(values.begin() + offset, values.end());
+    ExpectNear(
+        std::format("matmul {}x{} batch {} offset {}", n, m, batch_size, offset), out.Read(),
+        Reference(inputs, w.values(), n, m, batch_size)
+    );
+    ++cases;
+}
+
+void CheckProjectQkv(int q_dim, int kv_dim, int m, int batch_size) {
+    const auto rows = static_cast<size_t>(batch_size);
+    const auto input = Floats(rows * m, 1);
+    const DeviceBuffer<float> x(input);
+    const Weights wq(q_dim, m, 2);
+    const Weights wk(kv_dim, m, 3);
+    const Weights wv(kv_dim, m, 4);
+    const DeviceBuffer<float> q(rows * q_dim), k(rows * kv_dim), v(rows * kv_dim);
+    const DeviceBuffer<std::uint16_t> rounded(rows * m);
+    project_qkv_bf16_gpu(
+        q.get(), k.get(), v.get(), AsBf16(rounded), x.get(), wq.get(), wk.get(), wv.get(), q_dim,
+        kv_dim, m, batch_size
+    );
+    const auto name = std::format("project_qkv {} {} {} batch {}", q_dim, kv_dim, m, batch_size);
+    const auto bits = RoundAll(input);
+    ExpectBits(name + " rounded input", rounded.Read(), bits);
+    const auto values = FromBits(bits);
+    ExpectNear(name + " q", q.Read(), Reference(values, wq.values(), q_dim, m, batch_size));
+    ExpectNear(name + " k", k.Read(), Reference(values, wk.values(), kv_dim, m, batch_size));
+    ExpectNear(name + " v", v.Read(), Reference(values, wv.values(), kv_dim, m, batch_size));
+    ++cases;
+}
+
+void CheckMatmulAdd(int n, int m, int batch_size) {
+    const auto rows = static_cast<size_t>(batch_size);
+    const auto residual = Floats(rows * n, 5, 2.0f);
+    const auto input = Floats(rows * m, 6);
+    const DeviceBuffer<float> x(input);
+    const Weights w(n, m, 7);
+    const DeviceBuffer<float> out(residual);
+    const DeviceBuffer<std::uint16_t> rounded(rows * m);
+    matmul_add_bf16_gpu(out.get(), AsBf16(rounded), x.get(), w.get(), n, m, batch_size);
+    const auto name = std::format("matmul_add {}x{} batch {}", n, m, batch_size);
+    const auto bits = RoundAll(input);
+    ExpectBits(name + " rounded input", rounded.Read(), bits);
+    ExpectNear(name, out.Read(), Reference(FromBits(bits), w.values(), n, m, batch_size, &residual));
+    ++cases;
+}
+
+int silu_flips = 0;
+
+void CheckFeedForward(int hidden_dim, int dim, int batch_size) {
+    const auto rows = static_cast<size_t>(batch_size);
+    const auto residual = Floats(rows * dim, 8, 2.0f);
+    const auto input = Floats(rows * dim, 9);
+    const DeviceBuffer<float> x(input);
+    const Weights w1(hidden_dim, dim, 10);
+    const Weights w2(dim, hidden_dim, 11);
+    const Weights w3(hidden_dim, dim, 12);
+    const DeviceBuffer<float> out(residual);
+    const DeviceBuffer<float> lin1(rows * hidden_dim), lin2(rows * hidden_dim);
+    const DeviceBuffer<std::uint16_t> rounded(rows * std::max(dim, hidden_dim));
+    ffn_add_bf16_gpu(
+        out.get(), AsBf16(rounded), lin1.get(), lin2.get(), x.get(), w1.get(), w2.get(), w3.get(),
+        hidden_dim, dim, batch_size
+    );
+    const auto name = std::format("feed_forward {}x{} batch {}", hidden_dim, dim, batch_size);
+    const auto inputs = FromBits(RoundAll(input));
+    const auto gate = lin1.Read();
+    const auto up = lin2.Read();
+    ExpectNear(name + " gate", gate, Reference(inputs, w1.values(), hidden_dim, dim, batch_size));
+    ExpectNear(name + " up", up, Reference(inputs, w3.values(), hidden_dim, dim, batch_size));
+
+    // The GPU's expf may differ from the host's in the last bit, which can move the BF16
+    // rounding by one step; anything further is a bug.
+    const auto hidden = rounded.Read(rows * hidden_dim);
+    for (size_t i = 0; i < hidden.size(); ++i) {
+        const float value = gate[i] / (1.0f + std::exp(-gate[i])) * up[i];
+        const auto expected = RoundBits(value);
+        if (hidden[i] != expected) {
+            const auto steps = std::abs(static_cast<int>(hidden[i]) - static_cast<int>(expected));
+            if (steps > 1 || ((hidden[i] ^ expected) & 0x8000u) != 0) {
+                throw std::runtime_error(std::format(
+                    "{} hidden: index {} expected bits {:#06x} got {:#06x}", name, i, expected,
+                    hidden[i]
+                ));
+            }
+            ++silu_flips;
+        }
+    }
+    ExpectNear(
+        name, out.Read(),
+        Reference(FromBits(hidden), w2.values(), dim, hidden_dim, batch_size, &residual)
+    );
+    ++cases;
+}
+
+// Whether this build and device should take the tensor-core path; nullopt when the
+// architecture list (such as "native") does not say.
+std::optional<bool> ExpectTensorCores() {
+    int device = 0;
+    cudaDeviceProp properties{};
+    CHECK_CUDA(cudaGetDevice(&device));
+    CHECK_CUDA(cudaGetDeviceProperties(&properties, device));
+    const int capability = properties.major * 10 + properties.minor;
+    std::cout << std::format(
+        "device sm_{}, built for {}: tensor-core path {}\n", capability, QWEN3_CUDA_ARCHITECTURES,
+        bf16_matmul_cuda() ? "on" : "off"
+    );
+    bool built = false;
+    std::string_view architectures = QWEN3_CUDA_ARCHITECTURES;
+    while (!architectures.empty()) {
+        const auto end = architectures.find(',');
+        const auto entry = architectures.substr(0, end);
+        int architecture = 0;
+        if (std::from_chars(entry.data(), entry.data() + entry.size(), architecture).ec != std::errc{}) {
+            return std::nullopt;
+        }
+        built |= architecture >= 80 && architecture <= capability;
+        architectures = end == std::string_view::npos ? "" : architectures.substr(end + 1);
+    }
+    return capability >= 80 && built;
+}
+
+}  // namespace
+
+int main() {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        std::cout << "Skipping tensor-core tests: no CUDA device found\n";
+        const char* require = std::getenv("QWEN3_REQUIRE_CUDA");
+        return require != nullptr && std::string(require) == "1" ? 1 : kSkipped;
+    }
+    try {
+        CHECK_CUDA(cudaSetDevice(0));
+        const auto expected = ExpectTensorCores();
+        if (expected && *expected != bf16_matmul_cuda()) {
+            throw std::runtime_error("the tensor-core path was selected wrongly for this device");
+        }
+        if (!bf16_matmul_cuda()) {
+            std::cout << "FP32 prompt kernels selected, as expected; BF16 kernels not run\n";
+            return 0;
+        }
+        CheckRound();
+        for (const int batch_size : {2, 17, 63, 64, 65, 127, 128, 129, 511, 512, 513, 1025}) {
+            CheckProjectQkv(36, 12, 40, batch_size);
+            CheckProjectQkv(13, 5, 97, batch_size);
+            CheckProjectQkv(256, 64, 1024, batch_size);
+            CheckMatmulAdd(97, 40, batch_size);
+            CheckMatmulAdd(40, 48, batch_size);
+            CheckMatmulAdd(128, 2048, batch_size);
+            CheckFeedForward(72, 40, batch_size);
+            CheckFeedForward(13, 97, batch_size);
+            CheckFeedForward(1536, 128, batch_size);
+            CheckMatmul(33, 40, batch_size, 1);
+        }
+        for (const int batch_size : {17, 128}) {
+            CheckProjectQkv(2048, 1024, 1024, batch_size);
+            CheckMatmulAdd(1024, 2048, batch_size);
+            CheckFeedForward(3072, 1024, batch_size);
+        }
+        CheckProjectQkv(4096, 1024, 2560, 2);
+        CheckMatmulAdd(2560, 4096, 2);
+        CheckFeedForward(9728, 2560, 2);
+        std::cout << std::format(
+            "{} tensor-core cases within {} of the BF16-rounded reference (max error {:.3g}); {} "
+            "hidden values one BF16 step from the host's SiLU\n",
+            cases, kTolerance, worst, silu_flips
+        );
+    } catch (const std::exception& error) {
+        std::cerr << "tensor-core test failed: " << error.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

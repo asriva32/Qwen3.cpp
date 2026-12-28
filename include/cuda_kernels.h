@@ -36,6 +36,12 @@ void  qk_norm_rope_and_update_cache(float *q, float *k, const float *v, std::bfl
 void  ffn_gpu(float *out, float *lin1, float *lin2, const float *x, const std::bfloat16_t *w1, const std::bfloat16_t *w2, const std::bfloat16_t *w3, int hidden_dim, int dim, int batch_size = 1);
 void  attn_gpu(float *out, float *atth, const float *q, const std::bfloat16_t *k, const std::bfloat16_t *v, int head_dim, int n_heads, int n_kv_heads, const std::int32_t *start, int max_seq_len, int batch_size = 1);
 void  ffn_add_gpu(float *out, float *scratch, float *lin1, float *lin2, const float *x, const std::bfloat16_t *w1, const std::bfloat16_t *w2, const std::bfloat16_t *w3, int hidden_dim, int dim, int batch_size = 1);
+bool  bf16_matmul_cuda();
+void  round_bf16_gpu(std::bfloat16_t *out, const float *x, size_t count);
+void  matmul_bf16_gpu(float *out, const std::bfloat16_t *x, const std::bfloat16_t *weights, int n, int m, int batch_size, bool accumulate = false);
+void  project_qkv_bf16_gpu(float *q, float *k, float *v, std::bfloat16_t *rounded, const float *x, const std::bfloat16_t *wq, const std::bfloat16_t *wk, const std::bfloat16_t *wv, int q_dim, int kv_dim, int m, int batch_size);
+void  matmul_add_bf16_gpu(float *out, std::bfloat16_t *rounded, const float *x, const std::bfloat16_t *weights, int n, int m, int batch_size);
+void  ffn_add_bf16_gpu(float *out, std::bfloat16_t *rounded, float *lin1, float *lin2, const float *x, const std::bfloat16_t *w1, const std::bfloat16_t *w2, const std::bfloat16_t *w3, int hidden_dim, int dim, int batch_size);
 void  add_gpu(float *destination, const float *source, size_t count);
 void  embedding_gpu(float *out, const std::bfloat16_t *table, const std::int32_t *tokens, int dim, int batch_size);
 void  argmax_gpu(std::int32_t *out, const float *values, int count);

@@ -13,7 +13,7 @@ if(QWEN3_ENABLE_CUDA)
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
         if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-            set(CMAKE_CUDA_ARCHITECTURES 75 89)
+            set(CMAKE_CUDA_ARCHITECTURES 75 80 89)
         endif()
         enable_language(CUDA)
     else()
@@ -299,6 +299,19 @@ if(BUILD_TESTING)
         target_link_libraries(qwen3_fused_tests PRIVATE qwen3_core)
         add_test(NAME qwen3_fused_tests COMMAND qwen3_fused_tests)
         set_tests_properties(qwen3_fused_tests PROPERTIES SKIP_RETURN_CODE 77)
+
+        add_executable(qwen3_tensor_core_tests tests/test_tensor_core.cu)
+        set_target_properties(qwen3_tensor_core_tests PROPERTIES
+            CUDA_STANDARD 23
+            CUDA_STANDARD_REQUIRED ON
+        )
+        string(REPLACE ";" "," QWEN3_CUDA_ARCHITECTURE_LIST "${CMAKE_CUDA_ARCHITECTURES}")
+        target_compile_definitions(qwen3_tensor_core_tests PRIVATE
+            "QWEN3_CUDA_ARCHITECTURES=\"${QWEN3_CUDA_ARCHITECTURE_LIST}\"")
+        target_compile_options(qwen3_tensor_core_tests PRIVATE --default-stream=per-thread)
+        target_link_libraries(qwen3_tensor_core_tests PRIVATE qwen3_core)
+        add_test(NAME qwen3_tensor_core_tests COMMAND qwen3_tensor_core_tests)
+        set_tests_properties(qwen3_tensor_core_tests PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
 
