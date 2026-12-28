@@ -6,8 +6,6 @@
 #include "backend.h"
 #include "config.h"
 
-inline constexpr size_t kPrefillBatchSize = 128;
-
 struct State {
     Buffer lin1;
     Buffer lin2;

@@ -48,8 +48,20 @@ auto CpuBackend::Download(void* host, const void* device, std::size_t size) -> v
 
 auto CpuBackend::Synchronize() -> void {}
 
-auto CpuBackend::Embedding(float* out, const std::bfloat16_t* row, int dim) -> void {
-    std::copy_n(row, dim, out);
+auto CpuBackend::SetInputs(std::span<const std::int32_t> tokens, int pos) -> void {
+    CheckInputCount(tokens.size());
+    tokens_.assign(tokens.begin(), tokens.end());
+    pos_ = pos;
+}
+
+auto CpuBackend::Embedding(
+    float* out, const std::bfloat16_t* table, int dim, int batch_size
+) -> void {
+    const auto width = static_cast<size_t>(dim);
+    for (size_t t = 0; t < static_cast<size_t>(batch_size); ++t) {
+        const auto row = static_cast<size_t>(tokens_[t]);
+        std::copy_n(table + row * width, width, out + t * width);
+    }
 }
 
 auto CpuBackend::RmsNorm(
@@ -70,9 +82,10 @@ auto CpuBackend::QkNormRopeAndUpdateCache(
     float* q, float* k, const float* v,
     std::bfloat16_t* cache_k, std::bfloat16_t* cache_v,
     const std::bfloat16_t* q_norm, const std::bfloat16_t* k_norm,
-    int n_heads, int n_kv_heads, int head_dim, int pos,
+    int n_heads, int n_kv_heads, int head_dim,
     float eps, float theta, int rotary_dim, int batch_size
 ) -> void {
+    const int pos = pos_;
     const auto num_tokens = static_cast<size_t>(batch_size);
     const auto q_dim = n_heads * head_dim;
     const auto kv_dim = n_kv_heads * head_dim;
@@ -119,9 +132,10 @@ auto CpuBackend::QkNormRopeAndUpdateCache(
 auto CpuBackend::Attention(
     float* out, float* scores, const float* q,
     const std::bfloat16_t* cache_k, const std::bfloat16_t* cache_v,
-    int head_dim, int n_heads, int n_kv_heads, int pos,
+    int head_dim, int n_heads, int n_kv_heads,
     int max_seq_len, int batch_size
 ) -> void {
+    const int pos = pos_;
     const auto num_tokens = static_cast<size_t>(batch_size);
     const auto q_dim = n_heads * head_dim;
     const int queries_per_kv_head = n_heads / n_kv_heads;

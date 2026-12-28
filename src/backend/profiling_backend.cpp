@@ -90,8 +90,14 @@ auto ProfilingBackend::Synchronize() -> void {
     Time("synchronize", [&] { inner_->Synchronize(); });
 }
 
-auto ProfilingBackend::Embedding(float* out, const std::bfloat16_t* row, int dim) -> void {
-    Time("embedding", [&] { inner_->Embedding(out, row, dim); });
+auto ProfilingBackend::SetInputs(std::span<const std::int32_t> tokens, int pos) -> void {
+    inner_->SetInputs(tokens, pos);
+}
+
+auto ProfilingBackend::Embedding(
+    float* out, const std::bfloat16_t* table, int dim, int batch_size
+) -> void {
+    Time("embedding", [&] { inner_->Embedding(out, table, dim, batch_size); });
 }
 
 auto ProfilingBackend::RmsNorm(
@@ -117,13 +123,13 @@ auto ProfilingBackend::QkNormRopeAndUpdateCache(
     float* q, float* k, const float* v,
     std::bfloat16_t* cache_k, std::bfloat16_t* cache_v,
     const std::bfloat16_t* q_norm, const std::bfloat16_t* k_norm,
-    int n_heads, int n_kv_heads, int head_dim, int pos,
+    int n_heads, int n_kv_heads, int head_dim,
     float eps, float theta, int rotary_dim, int batch_size
 ) -> void {
     Time("qk_norm_rope_cache", [&] {
         inner_->QkNormRopeAndUpdateCache(
             q, k, v, cache_k, cache_v, q_norm, k_norm,
-            n_heads, n_kv_heads, head_dim, pos, eps, theta, rotary_dim, batch_size
+            n_heads, n_kv_heads, head_dim, eps, theta, rotary_dim, batch_size
         );
     });
 }
@@ -131,13 +137,13 @@ auto ProfilingBackend::QkNormRopeAndUpdateCache(
 auto ProfilingBackend::Attention(
     float* out, float* scores, const float* q,
     const std::bfloat16_t* cache_k, const std::bfloat16_t* cache_v,
-    int head_dim, int n_heads, int n_kv_heads, int pos,
+    int head_dim, int n_heads, int n_kv_heads,
     int max_seq_len, int batch_size
 ) -> void {
     Time("attention", [&] {
         inner_->Attention(
             out, scores, q, cache_k, cache_v,
-            head_dim, n_heads, n_kv_heads, pos, max_seq_len, batch_size
+            head_dim, n_heads, n_kv_heads, max_seq_len, batch_size
         );
     });
 }

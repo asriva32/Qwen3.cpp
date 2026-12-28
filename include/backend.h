@@ -2,9 +2,15 @@
 #define BACKEND_H
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
 #include <stdfloat>
 #include "utils.h"
+
+inline constexpr std::size_t kPrefillBatchSize = 128;
+
+void CheckInputCount(std::size_t count);
 
 class Buffer {
 public:
@@ -49,7 +55,13 @@ public:
     virtual void Download(void* host, const void* device, std::size_t size) = 0;
     virtual void Synchronize() = 0;
 
-    virtual void Embedding(float* out, const std::bfloat16_t* row, int dim) = 0;
+    virtual void SetInputs(std::span<const std::int32_t> tokens, int pos) = 0;
+    virtual void RunDecode(const std::function<void()>& operations) {
+        operations();
+    }
+    virtual void Embedding(
+        float* out, const std::bfloat16_t* table, int dim, int batch_size
+    ) = 0;
     virtual void RmsNorm(
         float* out, const float* x, const std::bfloat16_t* weight,
         float eps, int dim, int batch_size
@@ -62,13 +74,13 @@ public:
         float* q, float* k, const float* v,
         std::bfloat16_t* cache_k, std::bfloat16_t* cache_v,
         const std::bfloat16_t* q_norm, const std::bfloat16_t* k_norm,
-        int n_heads, int n_kv_heads, int head_dim, int pos,
+        int n_heads, int n_kv_heads, int head_dim,
         float eps, float theta, int rotary_dim, int batch_size
     ) = 0;
     virtual void Attention(
         float* out, float* scores, const float* q,
         const std::bfloat16_t* cache_k, const std::bfloat16_t* cache_v,
-        int head_dim, int n_heads, int n_kv_heads, int pos,
+        int head_dim, int n_heads, int n_kv_heads,
         int max_seq_len, int batch_size
     ) = 0;
     virtual void FeedForward(

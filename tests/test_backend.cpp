@@ -27,6 +27,7 @@ constexpr int kHeads = 4;
 constexpr int kKvHeads = 2;
 constexpr int kHeadDim = 64;
 constexpr int kMaxSeqLen = 64;
+constexpr int kVocab = 37;
 constexpr float kEps = 1e-6f;
 constexpr float kTheta = 1000000.0f;
 constexpr float kRelativeFloor = 1e-3f;
@@ -171,15 +172,26 @@ void CompareFloats(
     Compare(op, batch_size, cpu, cuda, tolerance);
 }
 
-void TestEmbedding(Backends& backends) {
-    const auto row = backends.Upload(RandomBfloats(kDim, -1.0f, 1.0f));
-    const auto out = backends.Allocate(kDim * sizeof(float));
+void SetInputs(Backends& backends, const std::vector<std::int32_t>& tokens, int pos) {
+    backends.Cpu().SetInputs(tokens, pos);
+    backends.Cuda().SetInputs(tokens, pos);
+}
+
+void TestEmbedding(Backends& backends, int batch_size) {
+    std::uniform_int_distribution<std::int32_t> distribution(0, kVocab - 1);
+    std::vector<std::int32_t> tokens(static_cast<size_t>(batch_size));
+    for (auto& token : tokens) token = distribution(generator);
+    SetInputs(backends, tokens, 0);
+    const size_t count = static_cast<size_t>(batch_size) * kDim;
+    const auto table = backends.Upload(RandomBfloats(static_cast<size_t>(kVocab) * kDim, -1.0f, 1.0f));
+    const auto out = backends.Allocate(count * sizeof(float));
     RunOnBoth(backends, [&](Backend& backend, auto on) {
         backend.Embedding(
-            on(out).template Get<float>(), on(row).template Get<std::bfloat16_t>(), kDim
+            on(out).template Get<float>(), on(table).template Get<std::bfloat16_t>(),
+            kDim, batch_size
         );
     });
-    CompareFloats(backends, "embedding", 1, out, kDim, kExact);
+    CompareFloats(backends, "embedding", batch_size, out, count, kExact);
 }
 
 void TestRmsNorm(Backends& backends, int batch_size) {
@@ -224,6 +236,7 @@ void TestQkNormRopeAndUpdateCache(Backends& backends, int batch_size, int pos) {
     const auto k_norm = backends.Upload(RandomBfloats(kHeadDim, 0.5f, 1.5f));
     const auto cache_k = backends.Allocate(cache_count * sizeof(std::bfloat16_t));
     const auto cache_v = backends.Allocate(cache_count * sizeof(std::bfloat16_t));
+    SetInputs(backends, std::vector<std::int32_t>(static_cast<size_t>(batch_size)), pos);
     RunOnBoth(backends, [&](Backend& backend, auto on) {
         backend.QkNormRopeAndUpdateCache(
             on(q).template Get<float>(), on(k).template Get<float>(),
@@ -232,7 +245,7 @@ void TestQkNormRopeAndUpdateCache(Backends& backends, int batch_size, int pos) {
             on(cache_v).template Get<std::bfloat16_t>(),
             on(q_norm).template Get<std::bfloat16_t>(),
             on(k_norm).template Get<std::bfloat16_t>(),
-            kHeads, kKvHeads, kHeadDim, pos, kEps, kTheta, kHeadDim, batch_size
+            kHeads, kKvHeads, kHeadDim, kEps, kTheta, kHeadDim, batch_size
         );
     });
     const auto suffix = "_pos" + std::to_string(pos);
@@ -253,13 +266,14 @@ void TestAttention(Backends& backends, int batch_size, int pos) {
     const auto cache_v = backends.Upload(RandomBfloats(cache_count, -2.0f, 2.0f));
     const auto scores = backends.Allocate(score_count * sizeof(float));
     const auto out = backends.Allocate(q_count * sizeof(float));
+    SetInputs(backends, std::vector<std::int32_t>(static_cast<size_t>(batch_size)), pos);
     RunOnBoth(backends, [&](Backend& backend, auto on) {
         backend.Attention(
             on(out).template Get<float>(), on(scores).template Get<float>(),
             on(q).template Get<float>(),
             on(cache_k).template Get<std::bfloat16_t>(),
             on(cache_v).template Get<std::bfloat16_t>(),
-            kHeadDim, kHeads, kKvHeads, pos, kMaxSeqLen, batch_size
+            kHeadDim, kHeads, kKvHeads, kMaxSeqLen, batch_size
         );
     });
     CompareFloats(
@@ -325,8 +339,8 @@ void TestArgmax(Backends& backends, int count, bool tie) {
 
 void RunAll() {
     Backends backends;
-    TestEmbedding(backends);
     for (const int batch_size : {1, 19}) {
+        TestEmbedding(backends, batch_size);
         TestRmsNorm(backends, batch_size);
         TestMatmul(backends, 384, kDim, batch_size);
         TestMatmul(backends, kDim, kHiddenDim, batch_size);
