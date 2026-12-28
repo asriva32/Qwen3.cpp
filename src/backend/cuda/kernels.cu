@@ -280,13 +280,15 @@ __device__ inline uint4 load_eight(
     if (vector) {
         return *reinterpret_cast<const uint4*>(source);
     }
-    auto *bits = reinterpret_cast<unsigned short*>(&values);
-    const auto *source_bits = reinterpret_cast<const unsigned short*>(source);
+    unsigned int words[4];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        bits[i] = column + i < m ? source_bits[i] : 0;
+    for (int i = 0; i < 4; ++i) {
+        const unsigned int low = column + 2 * i < m ? __bfloat16_as_ushort(source[2 * i]) : 0;
+        const unsigned int high =
+            column + 2 * i + 1 < m ? __bfloat16_as_ushort(source[2 * i + 1]) : 0;
+        words[i] = low | high << 16;
     }
-    return values;
+    return make_uint4(words[0], words[1], words[2], words[3]);
 }
 
 __device__ inline bool aligned_rows(const void *rows, int m) {
