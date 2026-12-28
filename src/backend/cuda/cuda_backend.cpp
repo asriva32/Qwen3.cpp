@@ -10,7 +10,8 @@ constexpr std::size_t kInputsSize = (1 + kPrefillBatchSize) * sizeof(std::int32_
 
 }  // namespace
 
-CudaBackend::CudaBackend() : inputs_copied_(nullptr, destroy_event_cuda) {
+CudaBackend::CudaBackend()
+    : inputs_copied_(nullptr, destroy_event_cuda), decode_graph_(nullptr, destroy_graph_cuda) {
     set_cuda_device(0);
     argmax_result_ = Allocate(sizeof(std::int32_t));
     inputs_ = Allocate(kInputsSize);
@@ -43,6 +44,20 @@ auto CudaBackend::SetInputs(std::span<const std::int32_t> tokens, int pos) -> vo
     upload_async_cuda(
         inputs_.Data(), staged, (1 + tokens.size()) * sizeof(std::int32_t), inputs_copied_.get()
     );
+}
+
+auto CudaBackend::RunDecode(const std::function<void()>& operations) -> void {
+    if (!decode_graph_) {
+        begin_capture_cuda();
+        try {
+            operations();
+        } catch (...) {
+            abort_capture_cuda();
+            throw;
+        }
+        decode_graph_.reset(end_capture_cuda());
+    }
+    launch_graph_cuda(decode_graph_.get());
 }
 
 auto CudaBackend::Embedding(

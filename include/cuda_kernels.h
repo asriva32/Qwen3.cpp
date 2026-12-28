@@ -16,6 +16,11 @@ extern "C" void* create_event_cuda();
 extern "C" void destroy_event_cuda(void* event);
 extern "C" void wait_event_cuda(void* event);
 extern "C" void upload_async_cuda(void* device, const void* host, size_t size, void* copied);
+extern "C" void begin_capture_cuda();
+extern "C" void* end_capture_cuda();
+extern "C" void abort_capture_cuda();
+extern "C" void launch_graph_cuda(void* exec);
+extern "C" void destroy_graph_cuda(void* exec);
 
 void  rmsnorm_gpu(float *out, const float *x, const std::bfloat16_t *weights, float eps, int n, int batch_size = 1);
 void  matmul_gpu(float *out, const float *x, const std::bfloat16_t *y, int n, int m, int batch_size = 1);

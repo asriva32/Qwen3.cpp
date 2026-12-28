@@ -93,6 +93,8 @@ if(QWEN3_ENABLE_CUDA)
         CUDA_STANDARD 23
         CUDA_STANDARD_REQUIRED ON
     )
+    target_compile_options(qwen3_core PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread>)
 endif()
 target_include_directories(qwen3_core
     PUBLIC
@@ -221,6 +223,20 @@ if(BUILD_TESTING)
             PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    add_executable(qwen3_cuda_graph_tests tests/test_cuda_graph.cpp)
+    target_link_libraries(qwen3_cuda_graph_tests PRIVATE qwen3_core)
+    if(QWEN3_ENABLE_CUDA)
+        target_sources(qwen3_cuda_graph_tests PRIVATE tests/cuda_device_count.cu)
+        set_target_properties(qwen3_cuda_graph_tests PROPERTIES
+            CUDA_STANDARD 23
+            CUDA_STANDARD_REQUIRED ON
+        )
+    endif()
+    add_test(NAME qwen3_cuda_graph_tests
+        COMMAND qwen3_cuda_graph_tests
+                "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
+    set_tests_properties(qwen3_cuda_graph_tests PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(qwen3_backend_tests tests/test_backend.cpp)
     target_link_libraries(qwen3_backend_tests PRIVATE qwen3_core)
     if(QWEN3_ENABLE_CUDA)
@@ -239,6 +255,7 @@ if(BUILD_TESTING)
             CUDA_STANDARD 23
             CUDA_STANDARD_REQUIRED ON
         )
+        target_compile_options(qwen3_kernel_tests PRIVATE --default-stream=per-thread)
         target_link_libraries(qwen3_kernel_tests PRIVATE qwen3_core)
         add_test(NAME qwen3_kernel_tests COMMAND qwen3_kernel_tests)
         set_tests_properties(qwen3_kernel_tests PROPERTIES SKIP_RETURN_CODE 77)

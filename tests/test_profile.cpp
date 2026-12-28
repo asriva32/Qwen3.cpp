@@ -15,7 +15,6 @@ namespace {
 
 using Counts = std::map<std::string, std::size_t>;
 
-constexpr std::size_t kStateBuffers = 9;
 constexpr int kContextLength = 256;
 
 struct Case {
@@ -93,7 +92,6 @@ void Check(const std::string& path, const Case& c) {
     const std::size_t batch = std::min(c.prompt_tokens, kPrefillBatchSize);
     const std::size_t chunks = (c.prompt_tokens + batch - 1) / batch;
     Counts prefill{
-        {"allocate", kStateBuffers},
         {"embedding", chunks},
         {"synchronize", 1},
     };

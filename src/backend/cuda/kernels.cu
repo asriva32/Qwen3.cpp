@@ -93,6 +93,39 @@ extern "C" void wait_event_cuda(void* event) {
     CUDA_CHECK(cudaEventSynchronize(static_cast<cudaEvent_t>(event)));
 }
 
+extern "C" void begin_capture_cuda() {
+    CUDA_CHECK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeGlobal));
+}
+
+extern "C" void* end_capture_cuda() {
+    cudaGraph_t graph = nullptr;
+    CUDA_CHECK(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t instantiated = cudaGraphInstantiate(&exec, graph, 0);
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    CUDA_CHECK(instantiated);
+    return exec;
+}
+
+extern "C" void abort_capture_cuda() {
+    cudaGraph_t graph = nullptr;
+    if (cudaStreamEndCapture(cudaStreamPerThread, &graph) == cudaSuccess && graph != nullptr) {
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    }
+    static_cast<void>(cudaGetLastError());
+}
+
+extern "C" void launch_graph_cuda(void* exec) {
+    CUDA_CHECK(cudaGraphLaunch(static_cast<cudaGraphExec_t>(exec), cudaStreamPerThread));
+}
+
+extern "C" void destroy_graph_cuda(void* exec) {
+    if (exec == nullptr) {
+        return;
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(exec)));
+}
+
 extern "C" void upload_async_cuda(void* device, const void* host, size_t size, void* copied) {
     CUDA_CHECK(cudaMemcpyAsync(device, host, size, cudaMemcpyHostToDevice, 0));
     CUDA_CHECK(cudaEventRecord(static_cast<cudaEvent_t>(copied), 0));

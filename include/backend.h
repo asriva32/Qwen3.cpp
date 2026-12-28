@@ -2,6 +2,7 @@
 #define BACKEND_H
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdfloat>
@@ -55,6 +56,9 @@ public:
     virtual void Synchronize() = 0;
 
     virtual void SetInputs(std::span<const std::int32_t> tokens, int pos) = 0;
+    virtual void RunDecode(const std::function<void()>& operations) {
+        operations();
+    }
     virtual void Embedding(
         float* out, const std::bfloat16_t* table, int dim, int batch_size
     ) = 0;
