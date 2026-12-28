@@ -100,6 +100,18 @@ public:
         return run;
     }
 
+    void Reject(const std::string& name, const Request& request) {
+        for (Model* model : {&model_, &reference_}) {
+            try {
+                Generate(*model, request);
+            } catch (const std::invalid_argument&) {
+                continue;
+            }
+            throw std::runtime_error(name + ": Generate did not throw invalid_argument");
+        }
+        std::cout << "ok   " << name << ": rejected\n";
+    }
+
     std::int32_t Eos() {
         return model_.GetInferenceConfig().eos_token_id;
     }
@@ -149,6 +161,12 @@ void CheckStoppingRules(const std::string& path, Device device) {
     const auto first = pair.Check("on_token throws", {Prompt(8, 6), 12, false, 0.0f, 3});
     Expect(first.tokens.size() == 3, "the on_token exception did not stop Generate");
     pair.Check("Generate after on_token threw", {Prompt(8, 7), 12});
+
+    const auto before = pair.Check("greedy before a negative temperature", {Prompt(6, 9), 12});
+    pair.Reject("negative temperature", {Prompt(6, 8), 12, false, -1.0f});
+    const auto after = pair.Check("Generate after a negative temperature", {Prompt(6, 9), 12});
+    Expect(after.tokens == before.tokens && after.logits == before.logits,
+           "Generate after a negative temperature differs from the same run before it");
 }
 
 void CheckContextLimit(const std::string& path, Device device) {

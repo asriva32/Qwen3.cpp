@@ -60,6 +60,34 @@ bool CheckDecodeMatchesPrefill(const std::string& path, Device device) {
     return passed;
 }
 
+bool CheckSampledDecodeMatchesPrefill(const std::string& path, Device device) {
+    Model model(path, kContextLength, device);
+    const std::vector<int> steps{1, 2, 7, 40};
+    const std::int32_t first = 11;
+
+    std::vector<std::int32_t> sampled;
+    std::vector<std::vector<float>> decode_logits;
+    model.Generate({first}, static_cast<std::size_t>(steps.back()) + 1,
+                   /*stop_on_eos=*/false, /*temperature=*/1.5f, /*seed=*/7,
+                   [&](std::int32_t token) {
+                       sampled.push_back(token);
+                       decode_logits.push_back(model.CopyLogits());
+                   });
+
+    bool passed = true;
+    for (const int k : steps) {
+        std::vector<std::int32_t> prompt{first};
+        prompt.insert(prompt.end(), sampled.begin(), sampled.begin() + k);
+        std::vector<float> prefill_logits;
+        model.Generate(prompt, 1, /*stop_on_eos=*/false, /*temperature=*/0.0f, /*seed=*/1,
+                       [&](std::int32_t) { prefill_logits = model.CopyLogits(); });
+        passed &= Compare("sampled step " + std::to_string(k) + " vs prompt of " +
+                              std::to_string(prompt.size()),
+                          decode_logits[k], prefill_logits);
+    }
+    return passed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -88,7 +116,8 @@ int main(int argc, char** argv) {
             }
             device = Device::GPU;
         }
-        const bool passed = CheckDecodeMatchesPrefill(argv[2], device);
+        const bool greedy = CheckDecodeMatchesPrefill(argv[2], device);
+        const bool passed = CheckSampledDecodeMatchesPrefill(argv[2], device) && greedy;
         std::cout << (passed ? "PASSED " : "FAILED ") << mode << " decode\n";
         return passed ? 0 : 1;
     } catch (const std::exception& error) {

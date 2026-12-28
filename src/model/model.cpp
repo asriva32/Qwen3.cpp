@@ -253,6 +253,20 @@ auto Model::Generate(
         CheckTokenId(token, config.vocab_size);
     }
     const size_t batch_size = std::min(prompt_tokens.size(), kPrefillBatchSize);
+    Sampler sampler(temperature, seed);
+    std::vector<float> host_logits(config.vocab_size);
+    struct Unread {
+        Backend& backend;
+        std::size_t count = 0;
+        ~Unread() {
+            try {
+                for (; count > 0; --count) {
+                    backend.ReadToken();
+                }
+            } catch (...) {
+            }
+        }
+    } unread{*backend_};
 
     if (profiler_) {
         profiler_->Reset();
@@ -264,7 +278,9 @@ auto Model::Generate(
         const auto batch_tokens = tokens.subspan(
             i, std::min(batch_size, prompt_tokens.size() - i));
 
-        Forward(batch_tokens, static_cast<int>(i), i + batch_size >= prompt_tokens.size());
+        const bool last = i + batch_size >= prompt_tokens.size();
+        Forward(batch_tokens, static_cast<int>(i), last);
+        unread.count = last ? 1 : 0;
     }
     backend_->Synchronize();
     const auto prefill_end = std::chrono::steady_clock::now();
@@ -275,21 +291,10 @@ auto Model::Generate(
         profiler_->BeginPhase(ProfilePhase::Decode);
     }
     const auto decode_start = std::chrono::steady_clock::now();
-    Sampler sampler(temperature, seed);
-    std::vector<float> host_logits(config.vocab_size);
     auto pos = static_cast<int>(prompt_tokens.size());
     std::chrono::steady_clock::time_point first_token;
     std::chrono::steady_clock::time_point last_token;
     launch_ahead_ = device_ == Device::GPU && profiler_ == nullptr && temperature == 0.0f;
-    struct Unread {
-        Backend& backend;
-        std::size_t count = 1;
-        ~Unread() {
-            for (; count > 0; --count) {
-                backend.ReadToken();
-            }
-        }
-    } unread{*backend_};
     while (result.tokens.size() < max_generated_tokens) {
         if (launch_ahead_ && result.tokens.size() + 1 < max_generated_tokens &&
             pos < config.max_seq_len) {
@@ -351,5 +356,8 @@ auto Model::Generate(
         std::chrono::duration<double>(decode_end - decode_start).count();
     result.stats.first_to_last_token_seconds =
         std::chrono::duration<double>(last_token - first_token).count();
+    for (; unread.count > 0; --unread.count) {
+        backend_->ReadToken();
+    }
     return result;
 }
