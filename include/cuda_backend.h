@@ -1,6 +1,8 @@
 #ifndef CUDA_BACKEND_H
 #define CUDA_BACKEND_H
+#include <cstdint>
 #include <memory>
+#include <vector>
 #include "backend.h"
 
 class CudaBackend final : public Backend {
@@ -45,14 +47,25 @@ public:
         int hidden_dim, int dim, int batch_size
     ) override;
     void Add(float* destination, const float* source, std::size_t count) override;
-    std::int32_t Argmax(const float* values, int count) override;
+    void SelectToken(const float* logits, int count) override;
+    std::int32_t ReadToken() override;
 
 private:
-    Buffer argmax_result_;
+    using Handle = std::unique_ptr<void, void (*)(void*)>;
+
+    void Selected();
+
     Buffer inputs_;
+    Buffer selection_;
+    Buffer read_tokens_;
+    std::vector<Handle> tokens_ready_;
+    std::uint64_t selected_ = 0;
+    std::uint64_t read_ = 0;
+    bool recording_ = false;
+    int recorded_selections_ = 0;
     Buffer staged_inputs_;
-    std::unique_ptr<void, void (*)(void*)> inputs_copied_;
-    std::unique_ptr<void, void (*)(void*)> decode_graph_;
+    Handle inputs_copied_;
+    Handle decode_graph_;
 };
 
 #endif

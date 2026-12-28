@@ -162,6 +162,10 @@ auto ProfilingBackend::Add(float* destination, const float* source, std::size_t 
     Time("add", [&] { inner_->Add(destination, source, count); });
 }
 
-auto ProfilingBackend::Argmax(const float* values, int count) -> std::int32_t {
-    return Time("argmax", [&] { return inner_->Argmax(values, count); });
+auto ProfilingBackend::SelectToken(const float* logits, int count) -> void {
+    Time("select_token", [&] { inner_->SelectToken(logits, count); });
+}
+
+auto ProfilingBackend::ReadToken() -> std::int32_t {
+    return Time("read_token", [&] { return inner_->ReadToken(); });
 }

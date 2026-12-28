@@ -94,6 +94,7 @@ void Check(const std::string& path, const Case& c) {
     Counts prefill{
         {"embedding", chunks},
         {"synchronize", 1},
+        {"select_token", 1},
     };
     AddForwards(prefill, config, chunks);
 
@@ -101,9 +102,13 @@ void Check(const std::string& path, const Case& c) {
     Counts decode;
     if (decode_forwards > 0) {
         decode["embedding"] = decode_forwards;
+        decode["select_token"] = decode_forwards;
     }
     AddForwards(decode, config, decode_forwards);
-    decode[c.temperature == 0.0f ? "argmax" : "download"] = c.generated_tokens;
+    decode["read_token"] = c.generated_tokens;
+    if (c.temperature != 0.0f) {
+        decode["download"] = c.generated_tokens;
+    }
 
     for (const std::string run : {"first", "second"}) {
         const auto name = c.name + ", " + run + " Generate";

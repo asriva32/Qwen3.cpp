@@ -91,7 +91,8 @@ public:
         int hidden_dim, int dim, int batch_size
     ) = 0;
     virtual void Add(float* destination, const float* source, std::size_t count) = 0;
-    virtual std::int32_t Argmax(const float* values, int count) = 0;
+    virtual void SelectToken(const float* logits, int count) = 0;
+    virtual std::int32_t ReadToken() = 0;
 
 private:
     std::function<void()> decode_;

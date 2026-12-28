@@ -1,5 +1,6 @@
 #ifndef CPU_BACKEND_H
 #define CPU_BACKEND_H
+#include <deque>
 #include <vector>
 #include "backend.h"
 
@@ -41,11 +42,13 @@ public:
         int hidden_dim, int dim, int batch_size
     ) override;
     void Add(float* destination, const float* source, std::size_t count) override;
-    std::int32_t Argmax(const float* values, int count) override;
+    void SelectToken(const float* logits, int count) override;
+    std::int32_t ReadToken() override;
 
 private:
     std::vector<std::int32_t> tokens_;
     int pos_ = 0;
+    std::deque<std::int32_t> selected_;
 };
 
 #endif

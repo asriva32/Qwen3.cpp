@@ -5,6 +5,7 @@
 #include <cstring>
 #include <new>
 #include <span>
+#include <stdexcept>
 
 #include "cpu_kernels.h"
 #include "sampler.h"
@@ -176,6 +177,19 @@ auto CpuBackend::Add(float* destination, const float* source, std::size_t count)
     }
 }
 
-auto CpuBackend::Argmax(const float* values, int count) -> std::int32_t {
-    return Sampler::Greedy(std::span<const float>(values, static_cast<std::size_t>(count)));
+auto CpuBackend::SelectToken(const float* logits, int count) -> void {
+    const auto token =
+        Sampler::Greedy(std::span<const float>(logits, static_cast<std::size_t>(count)));
+    pos_ += static_cast<int>(tokens_.size());
+    tokens_.assign(1, token);
+    selected_.push_back(token);
+}
+
+auto CpuBackend::ReadToken() -> std::int32_t {
+    if (selected_.empty()) {
+        throw std::logic_error("ReadToken has no selected token to read");
+    }
+    const auto token = selected_.front();
+    selected_.pop_front();
+    return token;
 }

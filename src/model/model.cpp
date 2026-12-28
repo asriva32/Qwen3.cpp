@@ -162,11 +162,11 @@ auto Model::InitializeInference(const ModelFile& file, int context_length) -> vo
     normalized_state_ = backend_->Allocate(prefill_capacity * dim * sizeof(float));
     logits_ = backend_->Allocate(vocab_size * sizeof(float));
     state_.emplace(&GetInferenceConfig(), *backend_);
-    backend_->PrepareDecode([this] { Layers(1); });
+    backend_->PrepareDecode([this] { Layers(1, true); });
     inference_mode_ = true;
 }
 
-auto Model::Forward(std::span<const std::int32_t> tokens, int pos) -> void {
+auto Model::Forward(std::span<const std::int32_t> tokens, int pos, bool last) -> void {
     const auto num_tokens = tokens.size();
     const auto& config = GetInferenceConfig();
 
@@ -181,14 +181,14 @@ auto Model::Forward(std::span<const std::int32_t> tokens, int pos) -> void {
     }
 
     backend_->SetInputs(tokens, pos);
-    if (num_tokens == 1) {
+    if (num_tokens == 1 && last) {
         backend_->RunDecode();
     } else {
-        Layers(num_tokens);
+        Layers(num_tokens, last);
     }
 }
 
-auto Model::Layers(std::size_t num_tokens) -> void {
+auto Model::Layers(std::size_t num_tokens, bool select) -> void {
     const auto& config = GetInferenceConfig();
     backend_->Embedding(
         hidden_state_.Get<float>(), embedding_.Get<bf16>(), config.dim,
@@ -220,6 +220,9 @@ auto Model::Layers(std::size_t num_tokens) -> void {
         config.dim,
         1
     );
+    if (select) {
+        backend_->SelectToken(logits_.Get<float>(), config.vocab_size);
+    }
 }
 
 auto Model::Generate(
@@ -258,7 +261,7 @@ auto Model::Generate(
         const auto batch_tokens = tokens.subspan(
             i, std::min(batch_size, prompt_tokens.size() - i));
 
-        Forward(batch_tokens, static_cast<int>(i));
+        Forward(batch_tokens, static_cast<int>(i), i + batch_size >= prompt_tokens.size());
     }
     backend_->Synchronize();
     const auto prefill_end = std::chrono::steady_clock::now();
@@ -272,11 +275,11 @@ auto Model::Generate(
     Sampler sampler(temperature, seed);
     std::vector<float> host_logits(config.vocab_size);
     auto pos = static_cast<int>(prompt_tokens.size());
+    std::size_t unread = 1;
     while (result.tokens.size() < max_generated_tokens) {
-        std::int32_t token;
-        if (temperature == 0.0f) {
-            token = backend_->Argmax(logits_.Get<float>(), config.vocab_size);
-        } else {
+        auto token = backend_->ReadToken();
+        --unread;
+        if (temperature != 0.0f) {
             backend_->Download(
                 host_logits.data(),
                 logits_.Get<float>(),
@@ -303,7 +306,15 @@ auto Model::Generate(
                 " tokens; use a larger --context-length"
             );
         }
-        Forward(std::span(&token, 1), pos++);
+        if (temperature != 0.0f) {
+            backend_->SetInputs(std::span(&token, 1), pos);
+        }
+        backend_->RunDecode();
+        ++unread;
+        ++pos;
+    }
+    for (; unread > 0; --unread) {
+        backend_->ReadToken();
     }
     const auto decode_end = std::chrono::steady_clock::now();
     if (profiler_) {
