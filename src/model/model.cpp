@@ -159,7 +159,7 @@ auto Model::InitializeInference(const ModelFile& file, int context_length) -> vo
         blocks_.push_back(std::move(block));
     }
 
-    const auto prefill_capacity = std::min(kPrefillBatchSize, static_cast<size_t>(config.max_seq_len));
+    const auto prefill_capacity = std::min(backend_->PromptChunk(), static_cast<size_t>(config.max_seq_len));
     hidden_state_ = backend_->Allocate(prefill_capacity * dim * sizeof(float));
     normalized_state_ = backend_->Allocate(prefill_capacity * dim * sizeof(float));
     logits_ = backend_->Allocate(vocab_size * sizeof(float));
@@ -252,7 +252,7 @@ auto Model::Generate(
     for (const auto token : prompt_tokens) {
         CheckTokenId(token, config.vocab_size);
     }
-    const size_t batch_size = std::min(prompt_tokens.size(), kPrefillBatchSize);
+    const size_t batch_size = std::min(prompt_tokens.size(), backend_->PromptChunk());
     Sampler sampler(temperature, seed);
     std::vector<float> host_logits(config.vocab_size);
     struct Unread {

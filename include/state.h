@@ -20,7 +20,7 @@ struct State {
 
     explicit State(const Config* c, Backend& backend)
         : batch_capacity(std::min(
-            kPrefillBatchSize,
+            backend.PromptChunk(),
             static_cast<size_t>(c->max_seq_len)
         )) {
         const auto q_dim = static_cast<size_t>(c->n_heads) * c->head_dim;
@@ -36,7 +36,10 @@ struct State {
         v           = allocate(kv_dim);
         attn_output = allocate(q_dim);
         projected   = allocate(static_cast<size_t>(c->dim));
-        attn_scores = allocate(static_cast<size_t>(c->n_heads) * c->max_seq_len);
+        attn_scores = backend.Allocate(
+            std::min(backend.AttentionScoreRows(c->head_dim), batch_capacity) * c->n_heads * c->max_seq_len *
+            sizeof(float)
+        );
     }
 };
 

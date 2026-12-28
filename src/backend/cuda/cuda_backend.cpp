@@ -8,7 +8,8 @@
 
 namespace {
 
-constexpr std::size_t kInputsSize = (2 + kPrefillBatchSize) * sizeof(std::int32_t);
+constexpr std::size_t kLargestChunk = 128;
+constexpr std::size_t kInputsSize = (2 + kLargestChunk) * sizeof(std::int32_t);
 constexpr int kTokenRing = 8;
 constexpr std::size_t kTokenRingSize = kTokenRing * sizeof(std::int32_t);
 
@@ -53,7 +54,7 @@ auto CudaBackend::Synchronize() -> void {
 }
 
 auto CudaBackend::SetInputs(std::span<const std::int32_t> tokens, int pos) -> void {
-    CheckInputCount(tokens.size());
+    CheckInputCount(tokens.size(), PromptChunk());
     wait_event_cuda(inputs_copied_.get());
     auto* staged = staged_inputs_.Get<std::int32_t>();
     staged[0] = pos;

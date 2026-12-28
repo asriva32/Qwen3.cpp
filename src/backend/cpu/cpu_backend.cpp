@@ -57,7 +57,7 @@ auto CpuBackend::Download(void* host, const void* device, std::size_t size) -> v
 auto CpuBackend::Synchronize() -> void {}
 
 auto CpuBackend::SetInputs(std::span<const std::int32_t> tokens, int pos) -> void {
-    CheckInputCount(tokens.size());
+    CheckInputCount(tokens.size(), PromptChunk());
     tokens_.assign(tokens.begin(), tokens.end());
     pos_ = pos;
 }

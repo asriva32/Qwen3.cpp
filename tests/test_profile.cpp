@@ -87,7 +87,7 @@ void Check(const std::string& path, const Case& c) {
     const auto& config = profiled.GetInferenceConfig();
     const auto* profiler = profiled.GetProfiler();
 
-    const std::size_t batch = std::min(c.prompt_tokens, kPrefillBatchSize);
+    const std::size_t batch = std::min<std::size_t>(c.prompt_tokens, 128);
     const std::size_t chunks = (c.prompt_tokens + batch - 1) / batch;
     Counts prefill{
         {"embedding", chunks},

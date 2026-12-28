@@ -9,9 +9,7 @@
 #include <utility>
 #include "utils.h"
 
-inline constexpr std::size_t kPrefillBatchSize = 128;
-
-void CheckInputCount(std::size_t count);
+void CheckInputCount(std::size_t count, std::size_t limit);
 
 class Buffer {
 public:
@@ -56,6 +54,14 @@ public:
     virtual void Download(void* host, const void* device, std::size_t size) = 0;
     virtual void Synchronize() = 0;
 
+    virtual std::size_t PromptChunk() const {
+        return 128;
+    }
+    // Rows of attention scores a pass needs, for State to size its buffer.
+    virtual std::size_t AttentionScoreRows(int head_dim) const {
+        static_cast<void>(head_dim);
+        return PromptChunk();
+    }
     virtual void SetInputs(std::span<const std::int32_t> tokens, int pos) = 0;
     virtual void PrepareDecode(std::function<void()> operations) {
         decode_ = std::move(operations);
