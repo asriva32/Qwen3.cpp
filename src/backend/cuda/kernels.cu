@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cfloat>
+#include <algorithm>
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -471,10 +472,10 @@ __global__ void attention_scores_kernel(
     const float *query = q + static_cast<size_t>(row) * head_dim;
     float *row_scores = scores + static_cast<size_t>(row) * max_seq_len;
 
-    const int warp_in_block = threadIdx.x / warpSize;
-    const int lane = threadIdx.x % warpSize;
     const int warps = blockDim.x / warpSize;
-    for (int token = warp_in_block; token < kv_len; token += warps) {
+    const int lane = threadIdx.x % warpSize;
+    for (int token = blockIdx.y * warps + threadIdx.x / warpSize; token < kv_len;
+         token += gridDim.y * warps) {
         const auto *key = k + static_cast<size_t>(token) * cache_stride +
             kv_head * head_dim;
         float sum = 0.0f;
@@ -576,6 +577,82 @@ __global__ void attention_output_kernel(
         sum += row_scores[token] * to_float(v[value_index]);
     }
     out[index] = sum;
+}
+
+constexpr int kOutputThreads = 256;
+constexpr int kOutputSlice = 32;
+constexpr int kOutputTile = 128;
+constexpr int kOutputLoads = kOutputTile * kOutputSlice / kOutputThreads;
+
+__global__ void __launch_bounds__(kOutputThreads) attention_output_tiled_kernel(
+    float *out,
+    const float *scores,
+    const __nv_bfloat16 *v,
+    int head_dim,
+    int n_heads,
+    int n_kv_heads,
+    const std::int32_t *start,
+    int max_seq_len,
+    int batch_size
+) {
+    const int slices = (head_dim + kOutputSlice - 1) / kOutputSlice;
+    const int row = blockIdx.x / slices;
+    const int first = (blockIdx.x % slices) * kOutputSlice;
+    const int batch = row / n_heads;
+    if (batch >= batch_size) {
+        return;
+    }
+    const int head = row % n_heads;
+    const int kv_head = head / (n_heads / n_kv_heads);
+    const int kv_len = *start + 1 + batch;
+    const int cache_stride = n_kv_heads * head_dim;
+    const int width = min(kOutputSlice, head_dim - first);
+    const float *row_scores = scores + static_cast<size_t>(row) * max_seq_len;
+    const __nv_bfloat16 *values = v + kv_head * head_dim + first;
+
+    __shared__ float tile_values[kOutputTile][kOutputSlice];
+    __shared__ float tile_scores[kOutputTile];
+    float staged[kOutputLoads];
+    float staged_score = 0.0f;
+    const auto load = [&](int base) {
+        for (int i = 0; i < kOutputLoads; ++i) {
+            const int element = threadIdx.x + i * kOutputThreads;
+            const int token = base + element / kOutputSlice;
+            const int component = element % kOutputSlice;
+            staged[i] = token < kv_len && component < width
+                ? to_float(values[static_cast<size_t>(token) * cache_stride + component])
+                : 0.0f;
+        }
+        if (threadIdx.x < kOutputTile && base + threadIdx.x < kv_len) {
+            staged_score = row_scores[base + threadIdx.x];
+        }
+    };
+
+    float sum = 0.0f;
+    load(0);
+    for (int base = 0; base < kv_len; base += kOutputTile) {
+        __syncthreads();
+        for (int i = 0; i < kOutputLoads; ++i) {
+            const int element = threadIdx.x + i * kOutputThreads;
+            tile_values[element / kOutputSlice][element % kOutputSlice] = staged[i];
+        }
+        if (threadIdx.x < kOutputTile) {
+            tile_scores[threadIdx.x] = staged_score;
+        }
+        __syncthreads();
+        if (base + kOutputTile < kv_len) {
+            load(base + kOutputTile);
+        }
+        if (threadIdx.x < kOutputSlice) {
+            const int count = min(kOutputTile, kv_len - base);
+            for (int token = 0; token < count; ++token) {
+                sum += tile_scores[token] * tile_values[token][threadIdx.x];
+            }
+        }
+    }
+    if (threadIdx.x < width) {
+        out[static_cast<size_t>(row) * head_dim + first + threadIdx.x] = sum;
+    }
 }
 
 __global__ void silu_multiply_kernel(float *first, const float *second, size_t count) {
@@ -773,6 +850,29 @@ void qk_norm_rope_and_update_cache(
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+constexpr int kScoreWarps = 256 / 32;
+
+int attention_score_slots() {
+    static const int slots = [] {
+        int device = 0;
+        int processors = 0;
+        int per_processor = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(
+            &processors, cudaDevAttrMultiProcessorCount, device
+        ));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &per_processor, attention_scores_kernel, kScoreWarps * 32, 0
+        ));
+        return processors * per_processor;
+    }();
+    return slots;
+}
+
+}  // namespace
+
 void attn_gpu(
     float *out,
     float *atth,
@@ -788,7 +888,10 @@ void attn_gpu(
 ) {
     constexpr int threads = 256;
     const int rows = batch_size * n_heads;
-    attention_scores_kernel<<<rows, threads>>>(
+    const int most = (max_seq_len + kScoreWarps - 1) / kScoreWarps;
+    const int spread =
+        batch_size == 1 ? std::clamp(attention_score_slots() / rows, 1, most) : 1;
+    attention_scores_kernel<<<dim3(rows, spread), threads>>>(
         atth,
         q,
         reinterpret_cast<const __nv_bfloat16*>(k),
@@ -804,6 +907,22 @@ void attn_gpu(
         atth, n_heads, start, max_seq_len, batch_size
     );
     CUDA_CHECK(cudaGetLastError());
+    if (batch_size == 1) {
+        const int slices = (head_dim + kOutputSlice - 1) / kOutputSlice;
+        attention_output_tiled_kernel<<<rows * slices, kOutputThreads>>>(
+            out,
+            atth,
+            reinterpret_cast<const __nv_bfloat16*>(v),
+            head_dim,
+            n_heads,
+            n_kv_heads,
+            start,
+            max_seq_len,
+            batch_size
+        );
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const auto count = static_cast<size_t>(rows) * head_dim;
     const auto blocks = static_cast<unsigned int>((count + threads - 1) / threads);
     attention_output_kernel<<<blocks, threads>>>(
@@ -920,6 +1039,7 @@ void load_kernels(Kernels... kernels) {
 }  // namespace
 
 extern "C" void load_kernels_cuda() {
+    attention_score_slots();
     load_kernels(
         matmul_tiled<2, 2>,
         matmul_tiled<4, 4>,
@@ -929,6 +1049,7 @@ extern "C" void load_kernels_cuda() {
         attention_scores_kernel,
         softmax_rows_kernel,
         attention_output_kernel,
+        attention_output_tiled_kernel,
         silu_multiply_kernel,
         add_kernel,
         embedding_kernel,
