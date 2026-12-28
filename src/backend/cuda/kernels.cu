@@ -589,6 +589,79 @@ __global__ void attention_scores_kernel(
     }
 }
 
+constexpr int kScoreTokens = 4;
+constexpr int kScoreChunk = 4;
+
+__global__ void __launch_bounds__(256) attention_scores_decode_kernel(
+    float *scores,
+    const float *q,
+    const __nv_bfloat16 *k,
+    int head_dim,
+    int n_heads,
+    int n_kv_heads,
+    const std::int32_t *start,
+    int max_seq_len
+) {
+    const int head = blockIdx.x;
+    const int kv_head = head / (n_heads / n_kv_heads);
+    const int kv_len = *start + 1;
+    const int cache_stride = n_kv_heads * head_dim;
+    const float scale = rsqrtf(static_cast<float>(head_dim));
+    const float *query = q + static_cast<size_t>(head) * head_dim;
+    float *row_scores = scores + static_cast<size_t>(head) * max_seq_len;
+
+    const int warps = blockDim.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+    const int step = gridDim.y * warps;
+    for (int token = blockIdx.y * warps + threadIdx.x / warpSize; token < kv_len;
+         token += kScoreTokens * step) {
+        const __nv_bfloat16 *keys[kScoreTokens];
+        float sums[kScoreTokens];
+#pragma unroll
+        for (int u = 0; u < kScoreTokens; ++u) {
+            keys[u] = k + static_cast<size_t>(min(token + u * step, kv_len - 1)) * cache_stride +
+                kv_head * head_dim;
+            sums[u] = 0.0f;
+        }
+        for (int base = lane; base < head_dim; base += warpSize * kScoreChunk) {
+            float query_values[kScoreChunk];
+            float key_values[kScoreTokens][kScoreChunk];
+#pragma unroll
+            for (int c = 0; c < kScoreChunk; ++c) {
+                const int i = base + c * warpSize;
+                query_values[c] = i < head_dim ? query[i] : 0.0f;
+#pragma unroll
+                for (int u = 0; u < kScoreTokens; ++u) {
+                    key_values[u][c] = i < head_dim ? to_float(keys[u][i]) : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < kScoreChunk; ++c) {
+                if (base + c * warpSize < head_dim) {
+#pragma unroll
+                    for (int u = 0; u < kScoreTokens; ++u) {
+                        sums[u] += query_values[c] * key_values[u][c];
+                    }
+                }
+            }
+        }
+        for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+#pragma unroll
+            for (int u = 0; u < kScoreTokens; ++u) {
+                sums[u] += __shfl_down_sync(0xffffffff, sums[u], offset);
+            }
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int u = 0; u < kScoreTokens; ++u) {
+                if (token + u * step < kv_len) {
+                    row_scores[token + u * step] = sums[u] * scale;
+                }
+            }
+        }
+    }
+}
+
 __global__ void softmax_rows_kernel(
     float *scores,
     int n_heads,
@@ -966,7 +1039,7 @@ int attention_score_slots() {
             &processors, cudaDevAttrMultiProcessorCount, device
         ));
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &per_processor, attention_scores_kernel, kScoreWarps * 32, 0
+            &per_processor, attention_scores_decode_kernel, kScoreWarps * 32, 0
         ));
         return processors * per_processor;
     }();
@@ -990,20 +1063,32 @@ void attn_gpu(
 ) {
     constexpr int threads = 256;
     const int rows = batch_size * n_heads;
-    const int most = (max_seq_len + kScoreWarps - 1) / kScoreWarps;
-    const int spread =
-        batch_size == 1 ? std::clamp(attention_score_slots() / rows, 1, most) : 1;
-    attention_scores_kernel<<<dim3(rows, spread), threads>>>(
-        atth,
-        q,
-        reinterpret_cast<const __nv_bfloat16*>(k),
-        head_dim,
-        n_heads,
-        n_kv_heads,
-        start,
-        max_seq_len,
-        batch_size
-    );
+    if (batch_size == 1) {
+        const int most = (max_seq_len + kScoreWarps - 1) / kScoreWarps;
+        const int spread = std::clamp(attention_score_slots() / rows, 1, most);
+        attention_scores_decode_kernel<<<dim3(rows, spread), threads>>>(
+            atth,
+            q,
+            reinterpret_cast<const __nv_bfloat16*>(k),
+            head_dim,
+            n_heads,
+            n_kv_heads,
+            start,
+            max_seq_len
+        );
+    } else {
+        attention_scores_kernel<<<rows, threads>>>(
+            atth,
+            q,
+            reinterpret_cast<const __nv_bfloat16*>(k),
+            head_dim,
+            n_heads,
+            n_kv_heads,
+            start,
+            max_seq_len,
+            batch_size
+        );
+    }
     CUDA_CHECK(cudaGetLastError());
     softmax_rows_kernel<<<rows, threads, threads * sizeof(float)>>>(
         atth, n_heads, start, max_seq_len, batch_size
@@ -1234,6 +1319,7 @@ extern "C" void load_kernels_cuda() {
         rmsnorm,
         qk_norm_rope_cache_kernel,
         attention_scores_kernel,
+        attention_scores_decode_kernel,
         softmax_rows_kernel,
         attention_output_kernel,
         attention_output_tiled_kernel,
