@@ -1057,6 +1057,244 @@ __global__ void __launch_bounds__(kOutputThreads) attention_output_tiled_kernel(
     }
 }
 
+constexpr int kFlashThreads = 128;
+constexpr int kFlashTile = 64;
+constexpr int kFlashScoreStride = kFlashTile + 4;
+
+template <int kDimTiles>
+constexpr int kFlashStride = kDimTiles * 16 + 8;
+
+template <int kDimTiles>
+constexpr int flash_shared_bytes() {
+    constexpr int values = kFlashTile * kFlashStride<kDimTiles> * 2;
+    constexpr int scores = kFlashTile * kFlashScoreStride * 4;
+    return (values > scores ? values : scores) + values + kFlashTile * 4;
+}
+
+__device__ void load_flash_tile(
+    __nv_bfloat16 *tile,
+    const __nv_bfloat16 *source,
+    int rows,
+    int head_dim,
+    int padded_dim,
+    int stride,
+    int row_stride
+) {
+    if (head_dim % 8 == 0) {
+        const int chunks = padded_dim / 8;
+        for (int i = threadIdx.x; i < kFlashTile * chunks; i += kFlashThreads) {
+            const int row = i / chunks;
+            const int column = (i % chunks) * 8;
+            uint4 packed = make_uint4(0, 0, 0, 0);
+            if (row < rows && column < head_dim) {
+                packed = *reinterpret_cast<const uint4*>(
+                    source + static_cast<size_t>(row) * row_stride + column
+                );
+            }
+            *reinterpret_cast<uint4*>(tile + row * stride + column) = packed;
+        }
+        return;
+    }
+    for (int i = threadIdx.x; i < kFlashTile * padded_dim; i += kFlashThreads) {
+        const int row = i / padded_dim;
+        const int column = i % padded_dim;
+        tile[row * stride + column] = row < rows && column < head_dim
+            ? source[static_cast<size_t>(row) * row_stride + column]
+            : __float2bfloat16(0.0f);
+    }
+}
+
+template <int kDimTiles>
+__global__ void __launch_bounds__(kFlashThreads) attention_prompt_bf16_kernel(
+    float *out,
+    const float *q,
+    const __nv_bfloat16 *cache_k,
+    const __nv_bfloat16 *cache_v,
+    int head_dim,
+    int n_heads,
+    int n_kv_heads,
+    const std::int32_t *start,
+    int batch_size
+) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    constexpr int kDims = kDimTiles * 16;
+    constexpr int kStride = kFlashStride<kDimTiles>;
+    constexpr int kValues = kFlashTile * kStride * 2;
+    constexpr int kScores = kFlashTile * kFlashScoreStride * 4;
+    using Accumulator = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
+    constexpr int kFlashWeightStride = kFlashTile + 8;
+
+    extern __shared__ __align__(128) unsigned char flash_shared[];
+    auto *keys = reinterpret_cast<__nv_bfloat16*>(flash_shared);
+    auto *values = reinterpret_cast<__nv_bfloat16*>(
+        flash_shared + (kValues > kScores ? kValues : kScores)
+    );
+    auto *row_factor = reinterpret_cast<float*>(
+        flash_shared + (kValues > kScores ? kValues : kScores) + kValues
+    );
+
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int first = (gridDim.x - 1 - blockIdx.x) * kFlashTile;
+    const int head = blockIdx.y;
+    const int kv_head = head / (n_heads / n_kv_heads);
+    const int pos = *start;
+    const int queries = min(kFlashTile, batch_size - first);
+    const int kv_len = pos + first + queries;
+    const int q_stride = n_heads * head_dim;
+    const int kv_stride = n_kv_heads * head_dim;
+    const float scale = rsqrtf(static_cast<float>(head_dim));
+    auto *warp_scores = reinterpret_cast<float*>(flash_shared) + warp * 16 * kFlashScoreStride;
+    auto *warp_weights = reinterpret_cast<__nv_bfloat16*>(warp_scores);
+
+    for (int i = lane; i < 16 * 16; i += 32) {
+        warp_scores[(i / 16) * kFlashScoreStride + i % 16] = static_cast<float>(i / 16);
+    }
+    __syncwarp();
+    Accumulator layout;
+    wmma::load_matrix_sync(layout, warp_scores, kFlashScoreStride, wmma::mem_row_major);
+    int fragment_row[Accumulator::num_elements];
+    for (int i = 0; i < Accumulator::num_elements; ++i) {
+        fragment_row[i] = warp * 16 + static_cast<int>(layout.x[i]);
+    }
+    __syncthreads();
+
+    for (int i = threadIdx.x; i < kFlashTile * kDims; i += kFlashThreads) {
+        const int row = i / kDims;
+        const int column = i % kDims;
+        float value = 0.0f;
+        if (row < queries && column < head_dim) {
+            value = q[static_cast<size_t>(first + row) * q_stride + head * head_dim + column];
+        }
+        keys[row * kStride + column] = __float2bfloat16(value);
+    }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> query[kDimTiles];
+    for (int d = 0; d < kDimTiles; ++d) {
+        wmma::load_matrix_sync(query[d], keys + warp * 16 * kStride + d * 16, kStride);
+    }
+    Accumulator output[kDimTiles];
+    for (int d = 0; d < kDimTiles; ++d) {
+        wmma::fill_fragment(output[d], 0.0f);
+    }
+
+    const int row = lane / 2;
+    const int half = lane % 2;
+    const int query_position = pos + first + warp * 16 + row;
+    const bool active = first + warp * 16 + row < batch_size;
+    float maximum = -FLT_MAX;
+    float total = 0.0f;
+    const auto *key_source = cache_k + kv_head * head_dim;
+    const auto *value_source = cache_v + kv_head * head_dim;
+
+    for (int base = 0; base < kv_len; base += kFlashTile) {
+        const int rows = min(kFlashTile, kv_len - base);
+        __syncthreads();
+        load_flash_tile(
+            keys, key_source + static_cast<size_t>(base) * kv_stride, rows, head_dim, kDims,
+            kStride, kv_stride
+        );
+        load_flash_tile(
+            values, value_source + static_cast<size_t>(base) * kv_stride, rows, head_dim,
+            kDims, kStride, kv_stride
+        );
+        __syncthreads();
+
+        Accumulator scores[kFlashTile / 16];
+        for (int j = 0; j < kFlashTile / 16; ++j) {
+            wmma::fill_fragment(scores[j], 0.0f);
+            for (int d = 0; d < kDimTiles; ++d) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> key;
+                wmma::load_matrix_sync(key, keys + j * 16 * kStride + d * 16, kStride);
+                wmma::mma_sync(scores[j], query[d], key, scores[j]);
+            }
+        }
+        __syncthreads();
+        for (int j = 0; j < kFlashTile / 16; ++j) {
+            wmma::store_matrix_sync(
+                warp_scores + j * 16, scores[j], kFlashScoreStride, wmma::mem_row_major
+            );
+        }
+        __syncwarp();
+
+        float weights[kFlashTile / 2];
+        float tile_maximum = -FLT_MAX;
+        for (int i = 0; i < kFlashTile / 2; ++i) {
+            const int column = half * (kFlashTile / 2) + i;
+            const bool visible = active && base + column <= query_position;
+            weights[i] = visible ? warp_scores[row * kFlashScoreStride + column] * scale : -FLT_MAX;
+            tile_maximum = fmaxf(tile_maximum, weights[i]);
+        }
+        tile_maximum = fmaxf(tile_maximum, __shfl_xor_sync(0xffffffff, tile_maximum, 1));
+        const float next = fmaxf(maximum, tile_maximum);
+        const float factor = next == -FLT_MAX ? 1.0f : expf(maximum - next);
+        float sum = 0.0f;
+        for (int i = 0; i < kFlashTile / 2; ++i) {
+            weights[i] = weights[i] == -FLT_MAX ? 0.0f : expf(weights[i] - next);
+            sum += weights[i];
+        }
+        sum += __shfl_xor_sync(0xffffffff, sum, 1);
+        total = total * factor + sum;
+        maximum = next;
+        __syncwarp();
+        for (int i = 0; i < kFlashTile / 2; ++i) {
+            warp_weights[row * kFlashWeightStride + half * (kFlashTile / 2) + i] =
+                __float2bfloat16(weights[i]);
+        }
+        if (half == 0) {
+            row_factor[warp * 16 + row] = factor;
+        }
+        __syncwarp();
+
+        for (int d = 0; d < kDimTiles; ++d) {
+            for (int i = 0; i < Accumulator::num_elements; ++i) {
+                output[d].x[i] *= row_factor[fragment_row[i]];
+            }
+        }
+        for (int j = 0; j < kFlashTile / 16; ++j) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> weight;
+            wmma::load_matrix_sync(weight, warp_weights + j * 16, kFlashWeightStride);
+            for (int d = 0; d < kDimTiles; ++d) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> value;
+                wmma::load_matrix_sync(value, values + j * 16 * kStride + d * 16, kStride);
+                wmma::mma_sync(output[d], weight, value, output[d]);
+            }
+        }
+    }
+
+    __syncwarp();
+    if (half == 0) {
+        row_factor[warp * 16 + row] = total > 0.0f ? 1.0f / total : 0.0f;
+    }
+    __syncwarp();
+    for (int d = 0; d < kDimTiles; ++d) {
+        for (int i = 0; i < Accumulator::num_elements; ++i) {
+            output[d].x[i] *= row_factor[fragment_row[i]];
+        }
+    }
+    constexpr int kGroup = kDimTiles < 4 ? kDimTiles : 4;
+    for (int group = 0; group < kDimTiles; group += kGroup) {
+        __syncwarp();
+        for (int d = 0; d < kGroup; ++d) {
+            wmma::store_matrix_sync(
+                warp_scores + d * 16, output[group + d], kFlashScoreStride, wmma::mem_row_major
+            );
+        }
+        __syncwarp();
+        for (int i = lane; i < 16 * kGroup * 16; i += 32) {
+            const int r = i / (kGroup * 16);
+            const int column = group * 16 + i % (kGroup * 16);
+            const int token = first + warp * 16 + r;
+            if (token < batch_size && column < head_dim) {
+                out[static_cast<size_t>(token) * q_stride + head * head_dim + column] =
+                    warp_scores[r * kFlashScoreStride + column - group * 16];
+            }
+        }
+    }
+#endif
+}
+
 __global__ void silu_multiply_kernel(float *first, const float *second, size_t count) {
     const auto index =
         static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1457,6 +1695,51 @@ void ffn_add_gpu(
     matmul_add_gpu(out, scratch, lin1, w2, dim, hidden_dim, 1);
 }
 
+template <int kDimTiles>
+void launch_attention_prompt_bf16(
+    float *out, const float *q, const __nv_bfloat16 *k, const __nv_bfloat16 *v, int head_dim,
+    int n_heads, int n_kv_heads, const std::int32_t *start, int batch_size
+) {
+    const dim3 grid((batch_size + kFlashTile - 1) / kFlashTile, n_heads);
+    attention_prompt_bf16_kernel<kDimTiles>
+        <<<grid, kFlashThreads, flash_shared_bytes<kDimTiles>()>>>(
+            out, q, k, v, head_dim, n_heads, n_kv_heads, start, batch_size
+        );
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void attn_prompt_bf16_gpu(
+    float *out,
+    const float *q,
+    const std::bfloat16_t *k,
+    const std::bfloat16_t *v,
+    int head_dim,
+    int n_heads,
+    int n_kv_heads,
+    const std::int32_t *start,
+    int batch_size
+) {
+    const auto *keys = reinterpret_cast<const __nv_bfloat16*>(k);
+    const auto *values = reinterpret_cast<const __nv_bfloat16*>(v);
+    const int tiles = (head_dim + 15) / 16;
+    if (tiles <= 1) {
+        launch_attention_prompt_bf16<1>(out, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size);
+    } else if (tiles <= 2) {
+        launch_attention_prompt_bf16<2>(out, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size);
+    } else if (tiles <= 4) {
+        launch_attention_prompt_bf16<4>(out, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size);
+    } else if (tiles * 16 <= kPromptAttentionMaxHeadDim) {
+        static_assert(kPromptAttentionMaxHeadDim == 8 * 16);
+        launch_attention_prompt_bf16<8>(out, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size);
+    } else {
+        fprintf(
+            stderr, "prompt attention supports head_dim up to %d, got %d\n",
+            kPromptAttentionMaxHeadDim, head_dim
+        );
+        std::abort();
+    }
+}
+
 bool bf16_matmul_cuda() {
     static const bool available = [] {
         int device = 0;
@@ -1665,6 +1948,10 @@ extern "C" void load_kernels_cuda() {
         softmax_rows_kernel,
         attention_output_kernel,
         attention_output_tiled_kernel,
+        attention_prompt_bf16_kernel<1>,
+        attention_prompt_bf16_kernel<2>,
+        attention_prompt_bf16_kernel<4>,
+        attention_prompt_bf16_kernel<8>,
         silu_multiply_kernel,
         add_kernel,
         embedding_kernel,

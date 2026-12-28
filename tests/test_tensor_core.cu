@@ -291,6 +291,130 @@ void CheckFeedForward(int hidden_dim, int dim, int batch_size) {
     ++cases;
 }
 
+long long ambiguous_weights = 0;
+long long all_weights = 0;
+
+// The kernel rounds each weight exp(score - running maximum) to BF16 per tile of 64 keys.
+// Where the exact weight lies within kWindow of a BF16 midpoint, the GPU's FP32 score may round
+// the other way; such weights add their one-step difference to that output's tolerance.
+// Simulated tensor-core scores (f32 sums of 16 products, truncated) err by at most 1.5e-6 here
+// and 5.4e-6 with the 4x query scale, so a weight's relative error stays below 1.1e-5 plus
+// the error of expf. A case fails if more than 1% of its weights are flagged.
+void CheckPromptAttention(
+    int head_dim, int n_heads, int n_kv_heads, int pos, int batch_size, float query_scale = 4.0f
+) {
+    constexpr int kTile = 64;
+    constexpr double kWindow = 1.5e-5;
+    long long flagged = 0;
+    long long weights_checked = 0;
+    const int q_dim = n_heads * head_dim;
+    const int kv_dim = n_kv_heads * head_dim;
+    const int kv_len = pos + batch_size;
+    const int capacity = kv_len + 3;
+    const auto query = Floats(static_cast<size_t>(batch_size) * q_dim, 30, query_scale);
+    auto key_bits = RoundAll(Floats(static_cast<size_t>(capacity) * kv_dim, 31));
+    auto value_bits = RoundAll(Floats(static_cast<size_t>(capacity) * kv_dim, 32));
+    std::fill(key_bits.begin() + static_cast<size_t>(kv_len) * kv_dim, key_bits.end(), 0x7FC0);
+    std::fill(value_bits.begin() + static_cast<size_t>(kv_len) * kv_dim, value_bits.end(), 0x7FC0);
+    const DeviceBuffer<float> q(query);
+    const DeviceBuffer<std::uint16_t> k(key_bits), v(value_bits);
+    const DeviceBuffer<std::int32_t> start(std::vector<std::int32_t>{pos});
+    const DeviceBuffer<float> out(static_cast<size_t>(batch_size) * q_dim);
+    attn_prompt_bf16_gpu(
+        out.get(), q.get(), AsBf16(k), AsBf16(v), head_dim, n_heads, n_kv_heads, start.get(),
+        batch_size
+    );
+    const auto actual = out.Read();
+    const auto keys = FromBits(key_bits);
+    const auto values = FromBits(value_bits);
+    const auto rounded_query = FromBits(RoundAll(query));
+    const double scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
+    const auto name = std::format(
+        "prompt attention head_dim {}, {} heads, {} kv heads, pos {}, batch {}", head_dim,
+        n_heads, n_kv_heads, pos, batch_size
+    );
+
+    double error = 0.0;
+    std::vector<double> scores(kTile), output(head_dim), slack(head_dim);
+    for (int token = 0; token < batch_size; ++token) {
+        for (int head = 0; head < n_heads; ++head) {
+            const int kv_head = head / (n_heads / n_kv_heads);
+            const float* row = rounded_query.data() + static_cast<size_t>(token) * q_dim +
+                head * head_dim;
+            const int visible = pos + token + 1;
+            double maximum = -INFINITY;
+            double total = 0.0;
+            std::ranges::fill(output, 0.0);
+            std::ranges::fill(slack, 0.0);
+            for (int base = 0; base < visible; base += kTile) {
+                const int count = std::min(kTile, visible - base);
+                double tile_maximum = -INFINITY;
+                for (int j = 0; j < count; ++j) {
+                    const float* key = keys.data() + static_cast<size_t>(base + j) * kv_dim +
+                        kv_head * head_dim;
+                    double sum = 0.0;
+                    for (int d = 0; d < head_dim; ++d) {
+                        sum += static_cast<double>(row[d]) * key[d];
+                    }
+                    scores[j] = sum * scale;
+                    tile_maximum = std::max(tile_maximum, scores[j]);
+                }
+                const double next = std::max(maximum, tile_maximum);
+                const double factor = std::exp(maximum - next);
+                total *= factor;
+                for (int d = 0; d < head_dim; ++d) {
+                    output[d] *= factor;
+                    slack[d] *= factor;
+                }
+                for (int j = 0; j < count; ++j) {
+                    const double weight = std::exp(scores[j] - next);
+                    total += weight;
+                    const auto bits = RoundBits(static_cast<float>(weight));
+                    const double rounded = FromBits(bits);
+                    const double other = FromBits(
+                        static_cast<std::uint16_t>(weight > rounded ? bits + 1 : bits - 1)
+                    );
+                    const bool ambiguous =
+                        std::fabs(weight - (rounded + other) / 2) <= kWindow * weight;
+                    flagged += ambiguous;
+                    ++weights_checked;
+                    const float* value = values.data() +
+                        static_cast<size_t>(base + j) * kv_dim + kv_head * head_dim;
+                    for (int d = 0; d < head_dim; ++d) {
+                        output[d] += rounded * value[d];
+                        if (ambiguous) {
+                            slack[d] += std::fabs((other - rounded) * value[d]);
+                        }
+                    }
+                }
+                maximum = next;
+            }
+            for (int d = 0; d < head_dim; ++d) {
+                const auto index = static_cast<size_t>(token) * q_dim + head * head_dim + d;
+                const double expected = output[d] / total;
+                const double difference = std::fabs(actual[index] - expected);
+                if (!(difference <= kTolerance + slack[d] / total)) {
+                    throw std::runtime_error(std::format(
+                        "{}: token {} head {} component {} expected {} got {} (tolerance {})",
+                        name, token, head, d, expected, actual[index],
+                        kTolerance + slack[d] / total
+                    ));
+                }
+                error = std::max(error, difference);
+            }
+        }
+    }
+    if (flagged * 100 > weights_checked) {
+        throw std::runtime_error(std::format(
+            "{}: {} of {} weights near a BF16 midpoint, over 1%", name, flagged, weights_checked
+        ));
+    }
+    ambiguous_weights += flagged;
+    all_weights += weights_checked;
+    worst = std::max(worst, error);
+    ++cases;
+}
+
 // Whether this build and device should take the tensor-core path; nullopt when the
 // architecture list (such as "native") does not say.
 std::optional<bool> ExpectTensorCores() {
@@ -355,13 +479,27 @@ int main() {
             CheckMatmulAdd(1024, 2048, batch_size);
             CheckFeedForward(3072, 1024, batch_size);
         }
+        for (const int length : {2, 17, 63, 64, 65, 127, 128, 129, 511, 512, 513, 1025}) {
+            const int batch_size = std::min(length, 512);
+            CheckPromptAttention(128, 16, 8, length - batch_size, batch_size);
+        }
+        CheckPromptAttention(128, 16, 8, 188, 128);
+        CheckPromptAttention(128, 16, 8, 100, 17);
+        CheckPromptAttention(128, 4, 2, 0, 65, 16.0f);
+        CheckPromptAttention(128, 4, 1, 40, 2, 16.0f);
+        CheckPromptAttention(96, 4, 4, 300, 65);
+        CheckPromptAttention(64, 8, 2, 70, 3);
+        CheckPromptAttention(40, 6, 3, 130, 5);
+        CheckPromptAttention(16, 4, 2, 20, 7);
+        CheckPromptAttention(12, 4, 2, 9, 129);
         CheckProjectQkv(4096, 1024, 2560, 2);
         CheckMatmulAdd(2560, 4096, 2);
         CheckFeedForward(9728, 2560, 2);
         std::cout << std::format(
             "{} tensor-core cases within {} of the BF16-rounded reference (max error {:.3g}); {} "
-            "hidden values one BF16 step from the host's SiLU\n",
-            cases, kTolerance, worst, silu_flips
+            "hidden values one BF16 step from the host's SiLU; {} of {} attention weights near a "
+            "BF16 midpoint\n",
+            cases, kTolerance, worst, silu_flips, ambiguous_weights, all_weights
         );
     } catch (const std::exception& error) {
         std::cerr << "tensor-core test failed: " << error.what() << '\n';
