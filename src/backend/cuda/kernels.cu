@@ -824,8 +824,9 @@ __global__ void attention_scores_kernel(
 
 constexpr int kScoreTokens = 4;
 constexpr int kScoreChunk = 4;
+constexpr int kScoreThreads = 256;
 
-__global__ void __launch_bounds__(256) attention_scores_decode_kernel(
+__global__ void __launch_bounds__(kScoreThreads) attention_scores_decode_kernel(
     float *scores,
     const float *q,
     const __nv_bfloat16 *k,
@@ -1492,7 +1493,6 @@ void qk_norm_rope_and_update_cache(
 
 namespace {
 
-constexpr int kScoreThreads = 256;
 constexpr int kScoreWarps = kScoreThreads / 32;
 
 int attention_score_slots() {
