@@ -13,6 +13,7 @@ struct GenerationStats {
     size_t generated_tokens = 0;
     double prefill_seconds = 0.0;
     double decode_seconds = 0.0;
+    double first_to_last_token_seconds = 0.0;
     bool stopped_on_eos = false;
     bool reached_token_limit = false;
 
@@ -21,7 +22,9 @@ struct GenerationStats {
     }
 
     double DecodeTokensPerSecond() const {
-        return decode_seconds > 0.0 ? generated_tokens / decode_seconds : 0.0;
+        return generated_tokens >= 2 && first_to_last_token_seconds > 0.0
+            ? (generated_tokens - 1) / first_to_last_token_seconds
+            : 0.0;
     }
 };
 

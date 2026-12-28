@@ -131,7 +131,7 @@ void Time(const std::string& path, std::size_t steps) {
     const double median = later[later.size() / 2];
     std::cout << std::format(
         "first decode step {:.3f} ms, median of {} later steps {:.3f} ms, "
-        "recording cost about {:.3f} ms\n",
+        "first-step overhead about {:.3f} ms\n",
         first, later.size(), median, first - median
     );
 }

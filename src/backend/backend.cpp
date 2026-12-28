@@ -45,6 +45,13 @@ auto CheckInputCount(std::size_t count) -> void {
     }
 }
 
+auto Backend::RunDecode() -> void {
+    if (!decode_) {
+        throw std::logic_error("RunDecode needs PrepareDecode first");
+    }
+    decode_();
+}
+
 auto CreateBackend(Device device) -> std::unique_ptr<Backend> {
     if (device == Device::GPU) {
 #if QWEN3_HAS_CUDA

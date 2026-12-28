@@ -4,10 +4,14 @@
 #include <cstdint>
 #include <stdfloat>
 
+inline constexpr int kSelectBlocks = 128;
+
 extern "C" void* upload_cuda(const void* host, size_t size);
 extern "C" void* allocate_cuda_zeroed(size_t size);
+extern "C" void* allocate_cuda_uncaptured(size_t size);
 extern "C" void free_cuda(void* device);
 extern "C" void set_cuda_device(int device);
+extern "C" void load_kernels_cuda();
 extern "C" void download_cuda(void* host, const void* device, size_t size);
 extern "C" void synchronize_cuda();
 extern "C" void* allocate_pinned_cuda(size_t size);
@@ -15,6 +19,8 @@ extern "C" void free_pinned_cuda(void* host);
 extern "C" void* create_event_cuda();
 extern "C" void destroy_event_cuda(void* event);
 extern "C" void wait_event_cuda(void* event);
+extern "C" void download_async_cuda(void* host, const void* device, size_t size);
+extern "C" void record_event_cuda(void* event);
 extern "C" void upload_async_cuda(void* device, const void* host, size_t size, void* copied);
 extern "C" void begin_capture_cuda();
 extern "C" void* end_capture_cuda();
@@ -30,5 +36,6 @@ void  attn_gpu(float *out, float *atth, const float *q, const std::bfloat16_t *k
 void  add_gpu(float *destination, const float *source, size_t count);
 void  embedding_gpu(float *out, const std::bfloat16_t *table, const std::int32_t *tokens, int dim, int batch_size);
 void  argmax_gpu(std::int32_t *out, const float *values, int count);
+void  select_token_gpu(std::int32_t *tokens, std::uint32_t *selections, int ring_size, std::int32_t *inputs, float *partial_values, std::int32_t *partial_indices, const float *values, int count, float *copies = nullptr, size_t copy_stride = 0);
 
 #endif

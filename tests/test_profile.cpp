@@ -28,18 +28,20 @@ std::string MatmulName(int n, int m) {
     return std::format("matmul {}x{}", n, m);
 }
 
-void AddForwards(Counts& counts, const Config& config, std::size_t forwards) {
+void AddForwards(
+    Counts& counts, const Config& config, std::size_t forwards, std::size_t with_logits
+) {
     if (forwards == 0) {
         return;
     }
     const auto layers = static_cast<std::size_t>(config.n_layers);
     const int q_dim = config.n_heads * config.head_dim;
     const int kv_dim = config.n_kv_heads * config.head_dim;
-    counts["rmsnorm"] += forwards * (2 * layers + 1);
+    counts["rmsnorm"] += forwards * 2 * layers + with_logits;
     counts[MatmulName(q_dim, config.dim)] += forwards * layers;
     counts[MatmulName(kv_dim, config.dim)] += forwards * layers * 2;
     counts[MatmulName(config.dim, q_dim)] += forwards * layers;
-    counts[MatmulName(config.vocab_size, config.dim)] += forwards;
+    counts[MatmulName(config.vocab_size, config.dim)] += with_logits;
     counts["qk_norm_rope_cache"] += forwards * layers;
     counts["attention"] += forwards * layers;
     counts["feed_forward"] += forwards * layers;
@@ -94,16 +96,21 @@ void Check(const std::string& path, const Case& c) {
     Counts prefill{
         {"embedding", chunks},
         {"synchronize", 1},
+        {"select_token", 1},
     };
-    AddForwards(prefill, config, chunks);
+    AddForwards(prefill, config, chunks, 1);
 
     const std::size_t decode_forwards = c.generated_tokens - 1;
     Counts decode;
     if (decode_forwards > 0) {
         decode["embedding"] = decode_forwards;
+        decode["select_token"] = decode_forwards;
     }
-    AddForwards(decode, config, decode_forwards);
-    decode[c.temperature == 0.0f ? "argmax" : "download"] = c.generated_tokens;
+    AddForwards(decode, config, decode_forwards, decode_forwards);
+    decode["read_token"] = c.generated_tokens;
+    if (c.temperature != 0.0f) {
+        decode["download"] = c.generated_tokens;
+    }
 
     for (const std::string run : {"first", "second"}) {
         const auto name = c.name + ", " + run + " Generate";

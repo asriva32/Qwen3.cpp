@@ -1,22 +1,38 @@
 #include "cuda_backend.h"
 
 #include <algorithm>
+#include <stdexcept>
+#include <utility>
 
 #include "cuda_kernels.h"
 
 namespace {
 
-constexpr std::size_t kInputsSize = (1 + kPrefillBatchSize) * sizeof(std::int32_t);
+constexpr std::size_t kInputsSize = (2 + kPrefillBatchSize) * sizeof(std::int32_t);
+constexpr int kTokenRing = 8;
+constexpr std::size_t kTokenRingSize = kTokenRing * sizeof(std::int32_t);
+
+struct Selection {
+    float partial_values[kSelectBlocks];
+    std::int32_t partial_indices[kSelectBlocks];
+    std::int32_t tokens[kTokenRing];
+    std::uint32_t count;
+};
 
 }  // namespace
 
 CudaBackend::CudaBackend()
     : inputs_copied_(nullptr, destroy_event_cuda), decode_graph_(nullptr, destroy_graph_cuda) {
     set_cuda_device(0);
-    argmax_result_ = Allocate(sizeof(std::int32_t));
+    load_kernels_cuda();
     inputs_ = Allocate(kInputsSize);
+    selection_ = Allocate(sizeof(Selection));
     staged_inputs_ = Buffer(allocate_pinned_cuda(kInputsSize), kInputsSize, free_pinned_cuda);
+    read_tokens_ = Buffer(allocate_pinned_cuda(kTokenRingSize), kTokenRingSize, free_pinned_cuda);
     inputs_copied_.reset(create_event_cuda());
+    for (int i = 0; i < kTokenRing; ++i) {
+        tokens_ready_.emplace_back(create_event_cuda(), destroy_event_cuda);
+    }
 }
 
 auto CudaBackend::Allocate(std::size_t size) -> Buffer {
@@ -40,30 +56,46 @@ auto CudaBackend::SetInputs(std::span<const std::int32_t> tokens, int pos) -> vo
     wait_event_cuda(inputs_copied_.get());
     auto* staged = staged_inputs_.Get<std::int32_t>();
     staged[0] = pos;
-    std::ranges::copy(tokens, staged + 1);
+    staged[1] = static_cast<std::int32_t>(tokens.size());
+    std::ranges::copy(tokens, staged + 2);
     upload_async_cuda(
-        inputs_.Data(), staged, (1 + tokens.size()) * sizeof(std::int32_t), inputs_copied_.get()
+        inputs_.Data(), staged, (2 + tokens.size()) * sizeof(std::int32_t), inputs_copied_.get()
     );
 }
 
-auto CudaBackend::RunDecode(const std::function<void()>& operations) -> void {
+auto CudaBackend::PrepareDecode(std::function<void()> operations) -> void {
+    decode_graph_.reset();
+    recorded_selections_ = 0;
+    begin_capture_cuda();
+    recording_ = true;
+    try {
+        operations();
+    } catch (...) {
+        recording_ = false;
+        abort_capture_cuda();
+        throw;
+    }
+    recording_ = false;
+    decode_graph_.reset(end_capture_cuda());
+}
+
+auto CudaBackend::RunDecode() -> void {
     if (!decode_graph_) {
-        begin_capture_cuda();
-        try {
-            operations();
-        } catch (...) {
-            abort_capture_cuda();
-            throw;
-        }
-        decode_graph_.reset(end_capture_cuda());
+        throw std::logic_error("RunDecode needs PrepareDecode first");
+    }
+    if (selected_ - read_ + recorded_selections_ > kTokenRing) {
+        throw std::logic_error("Too many selected tokens are unread");
     }
     launch_graph_cuda(decode_graph_.get());
+    for (int i = 0; i < recorded_selections_; ++i) {
+        Selected();
+    }
 }
 
 auto CudaBackend::Embedding(
     float* out, const std::bfloat16_t* table, int dim, int batch_size
 ) -> void {
-    embedding_gpu(out, table, inputs_.Get<std::int32_t>() + 1, dim, batch_size);
+    embedding_gpu(out, table, inputs_.Get<std::int32_t>() + 2, dim, batch_size);
 }
 
 auto CudaBackend::RmsNorm(
@@ -118,10 +150,50 @@ auto CudaBackend::Add(float* destination, const float* source, std::size_t count
     add_gpu(destination, source, count);
 }
 
-auto CudaBackend::Argmax(const float* values, int count) -> std::int32_t {
-    auto* result = argmax_result_.Get<std::int32_t>();
-    argmax_gpu(result, values, count);
-    std::int32_t token = 0;
-    download_cuda(&token, result, sizeof(token));
-    return token;
+auto CudaBackend::SelectToken(const float* logits, int count) -> void {
+    if (selected_ - read_ >= kTokenRing) {
+        throw std::logic_error("Too many selected tokens are unread");
+    }
+    const auto copy_size = 2 * static_cast<std::size_t>(count) * sizeof(float);
+    if (selected_logits_.Size() < copy_size) {
+        if (decode_graph_ || selected_ != read_) {
+            throw std::logic_error("SelectToken cannot grow its logits copies now");
+        }
+        selected_logits_ = Buffer(allocate_cuda_uncaptured(copy_size), copy_size, free_cuda);
+    }
+    auto* selection = selection_.Get<Selection>();
+    select_token_gpu(
+        selection->tokens, &selection->count, kTokenRing, inputs_.Get<std::int32_t>(),
+        selection->partial_values, selection->partial_indices, logits, count,
+        selected_logits_.Get<float>(), selected_logits_.Size() / (2 * sizeof(float))
+    );
+    download_async_cuda(read_tokens_.Data(), selection->tokens, kTokenRingSize);
+    if (recording_) {
+        ++recorded_selections_;
+    } else {
+        Selected();
+    }
+}
+
+auto CudaBackend::Selected() -> void {
+    record_event_cuda(tokens_ready_[selected_ % kTokenRing].get());
+    ++selected_;
+}
+
+auto CudaBackend::SelectedLogits() -> const float* {
+    if (read_ == 0) {
+        return nullptr;
+    }
+    const auto stride = selected_logits_.Size() / (2 * sizeof(float));
+    return selected_logits_.Get<float>() + ((read_ - 1) % 2) * stride;
+}
+
+auto CudaBackend::ReadToken() -> std::int32_t {
+    if (read_ == selected_) {
+        throw std::logic_error("ReadToken has no selected token to read");
+    }
+    const auto slot = read_ % kTokenRing;
+    wait_event_cuda(tokens_ready_[slot].get());
+    ++read_;
+    return read_tokens_.Get<std::int32_t>()[slot];
 }

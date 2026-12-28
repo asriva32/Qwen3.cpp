@@ -183,7 +183,8 @@ void TestEmbedding(Backends& backends, int batch_size) {
     for (auto& token : tokens) token = distribution(generator);
     SetInputs(backends, tokens, 0);
     const size_t count = static_cast<size_t>(batch_size) * kDim;
-    const auto table = backends.Upload(RandomBfloats(static_cast<size_t>(kVocab) * kDim, -1.0f, 1.0f));
+    const auto table =
+        backends.Upload(RandomBfloats(static_cast<size_t>(kVocab) * kDim, -1.0f, 1.0f));
     const auto out = backends.Allocate(count * sizeof(float));
     RunOnBoth(backends, [&](Backend& backend, auto on) {
         backend.Embedding(
@@ -314,7 +315,7 @@ void TestAdd(Backends& backends, int batch_size) {
     CompareFloats(backends, "add", batch_size, destination, count, kExact);
 }
 
-void TestArgmax(Backends& backends, int count, bool tie) {
+void TestSelectToken(Backends& backends, int count, bool tie) {
     auto values = RandomFloats(static_cast<size_t>(count), -10.0f, 10.0f);
     if (tie) {
         const float maximum = *std::ranges::max_element(values) + 1.0f;
@@ -326,13 +327,110 @@ void TestArgmax(Backends& backends, int count, bool tie) {
         std::ranges::max_element(values) - values.begin()
     );
     const auto uploaded = backends.Upload(values);
-    const auto cpu = backends.Cpu().Argmax(uploaded.cpu.Get<float>(), count);
-    const auto cuda = backends.Cuda().Argmax(uploaded.cuda.Get<float>(), count);
-    const auto op = std::string(tie ? "argmax_tie" : "argmax");
+    const std::vector<std::int32_t> inputs{3, 1, 4};
+    RunOnBoth(backends, [&](Backend& backend, auto on) {
+        backend.SetInputs(inputs, 5);
+        backend.SelectToken(on(uploaded).template Get<float>(), count);
+    });
+    const auto cpu = backends.Cpu().ReadToken();
+    const auto cuda = backends.Cuda().ReadToken();
+    const auto op = std::string(tie ? "select_token_tie" : "select_token");
     std::cout << "backend-err " << op << ' ' << count << " cpu=" << cpu
               << " cuda=" << cuda << " expected=" << expected << '\n';
     if (cpu != expected || cuda != expected) {
         std::cout << "FAILED " << op << ' ' << count << '\n';
+        ++failures;
+    }
+}
+
+void TestSelectedTokenIsNextInput(Backends& backends) {
+    const auto table =
+        backends.Upload(RandomBfloats(static_cast<size_t>(kVocab) * kDim, -1.0f, 1.0f));
+    auto first = RandomFloats(kVocab, -1.0f, 1.0f);
+    auto second = RandomFloats(kVocab, -1.0f, 1.0f);
+    first[11] = 5.0f;
+    second[29] = 5.0f;
+    const auto first_logits = backends.Upload(first);
+    const auto second_logits = backends.Upload(second);
+    const auto out = backends.Allocate(static_cast<size_t>(kDim) * sizeof(float));
+    const std::vector<std::int32_t> prompt{1, 2, 3, 4};
+    RunOnBoth(backends, [&](Backend& backend, auto on) {
+        backend.SetInputs(prompt, 0);
+        backend.SelectToken(on(first_logits).template Get<float>(), kVocab);
+        backend.SelectToken(on(second_logits).template Get<float>(), kVocab);
+        backend.Embedding(
+            on(out).template Get<float>(), on(table).template Get<std::bfloat16_t>(), kDim, 1
+        );
+    });
+    const auto selected_logits = [&](Backend& backend) {
+        std::vector<float> logits(kVocab);
+        backend.Download(logits.data(), backend.SelectedLogits(), kVocab * sizeof(float));
+        return logits;
+    };
+    for (Backend* backend : {&backends.Cpu(), &backends.Cuda()}) {
+        const auto first_token = backend->ReadToken();
+        const bool first_kept =
+            backend == &backends.Cpu() || selected_logits(*backend) == first;
+        const auto second_token = backend->ReadToken();
+        const bool second_kept =
+            backend == &backends.Cpu() || selected_logits(*backend) == second;
+        if (!first_kept || !second_kept) {
+            std::cout << "FAILED selected_logits\n";
+            ++failures;
+        }
+        bool rejected = false;
+        try {
+            backend->ReadToken();
+        } catch (const std::logic_error&) {
+            rejected = true;
+        }
+        if (first_token != 11 || second_token != 29 || !rejected) {
+            std::cout << "FAILED read_token order " << first_token << ' ' << second_token
+                      << " rejected=" << rejected << '\n';
+            ++failures;
+        }
+    }
+    CompareFloats(backends, "selected_embedding", 1, out, kDim, kExact);
+    std::vector<std::bfloat16_t> row(kDim);
+    backends.Cpu().Download(
+        row.data(), table.cpu.Get<std::bfloat16_t>() + 29 * kDim, kDim * sizeof(std::bfloat16_t)
+    );
+    std::vector<float> actual(kDim);
+    backends.Cpu().Download(actual.data(), out.cpu.Data(), kDim * sizeof(float));
+    if (actual != ToFloats(row)) {
+        std::cout << "FAILED selected token is not the next input\n";
+        ++failures;
+    }
+}
+
+void TestDecodeGraph(Backends& backends) {
+    Backend& cuda = backends.Cuda();
+    bool rejected = false;
+    try {
+        cuda.RunDecode();
+    } catch (const std::logic_error&) {
+        rejected = true;
+    }
+    const std::vector<float> ones(kDim, 1.0f);
+    const auto destination = backends.Upload(std::vector<float>(kDim, 0.0f));
+    const auto source = backends.Upload(ones);
+    cuda.PrepareDecode([&] {
+        cuda.Add(destination.cuda.Get<float>(), source.cuda.Get<float>(), kDim);
+    });
+    std::vector<float> after_prepare(kDim);
+    cuda.Synchronize();
+    cuda.Download(after_prepare.data(), destination.cuda.Data(), kDim * sizeof(float));
+    cuda.RunDecode();
+    cuda.RunDecode();
+    std::vector<float> after_runs(kDim);
+    cuda.Synchronize();
+    cuda.Download(after_runs.data(), destination.cuda.Data(), kDim * sizeof(float));
+    const bool recorded = std::ranges::all_of(after_prepare, [](float v) { return v == 0.0f; });
+    const bool replayed = std::ranges::all_of(after_runs, [](float v) { return v == 2.0f; });
+    std::cout << "backend-err decode_graph rejected=" << rejected << " recorded=" << recorded
+              << " replayed=" << replayed << '\n';
+    if (!rejected || !recorded || !replayed) {
+        std::cout << "FAILED decode_graph\n";
         ++failures;
     }
 }
@@ -352,9 +450,11 @@ void RunAll() {
         TestFeedForward(backends, batch_size);
         TestAdd(backends, batch_size);
     }
-    TestArgmax(backends, 151936, false);
-    TestArgmax(backends, 151936, true);
-    TestArgmax(backends, 97, true);
+    TestSelectToken(backends, 151936, false);
+    TestSelectToken(backends, 151936, true);
+    TestSelectToken(backends, 97, true);
+    TestSelectedTokenIsNextInput(backends);
+    TestDecodeGraph(backends);
 }
 
 }  // namespace

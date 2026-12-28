@@ -48,6 +48,16 @@ extern "C" void* allocate_cuda_zeroed(size_t size) {
     return device;
 }
 
+extern "C" void* allocate_cuda_uncaptured(size_t size) {
+    auto mode = cudaStreamCaptureModeRelaxed;
+    CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+    void* device = nullptr;
+    const cudaError_t allocated = cudaMalloc(&device, size);
+    CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+    CUDA_CHECK(allocated);
+    return device;
+}
+
 extern "C" void free_cuda(void* device) {
     if (device == nullptr) {
         return;
@@ -124,6 +134,14 @@ extern "C" void destroy_graph_cuda(void* exec) {
         return;
     }
     CUDA_CHECK(cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(exec)));
+}
+
+extern "C" void download_async_cuda(void* host, const void* device, size_t size) {
+    CUDA_CHECK(cudaMemcpyAsync(host, device, size, cudaMemcpyDeviceToHost, 0));
+}
+
+extern "C" void record_event_cuda(void* event) {
+    CUDA_CHECK(cudaEventRecord(static_cast<cudaEvent_t>(event), 0));
 }
 
 extern "C" void upload_async_cuda(void* device, const void* host, size_t size, void* copied) {
@@ -590,40 +608,87 @@ __global__ void embedding_kernel(
     }
 }
 
-__global__ void argmax_kernel(
-    std::int32_t *out,
-    const float *values,
-    int count
+__device__ inline void keep_greater(
+    float& maximum, int& index, float other_maximum, int other_index
 ) {
-    __shared__ float maxima[256];
-    __shared__ int indices[256];
-    float local_max = -FLT_MAX;
-    int local_index = 0;
-    for (int index = threadIdx.x; index < count; index += blockDim.x) {
-        const float value = values[index];
-        if (value > local_max || (value == local_max && index < local_index)) {
-            local_max = value;
-            local_index = index;
-        }
+    if (other_maximum > maximum || (other_maximum == maximum && other_index < index)) {
+        maximum = other_maximum;
+        index = other_index;
     }
-    maxima[threadIdx.x] = local_max;
-    indices[threadIdx.x] = local_index;
+}
+
+template <int kThreads>
+__device__ void reduce_greatest(float maximum, int index, float* maxima, int* indices) {
+    maxima[threadIdx.x] = maximum;
+    indices[threadIdx.x] = index;
     __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
         if (threadIdx.x < stride) {
-            const float other_max = maxima[threadIdx.x + stride];
-            const int other_index = indices[threadIdx.x + stride];
-            if (other_max > maxima[threadIdx.x] ||
-                (other_max == maxima[threadIdx.x] &&
-                 other_index < indices[threadIdx.x])) {
-                maxima[threadIdx.x] = other_max;
-                indices[threadIdx.x] = other_index;
-            }
+            keep_greater(
+                maxima[threadIdx.x], indices[threadIdx.x],
+                maxima[threadIdx.x + stride], indices[threadIdx.x + stride]
+            );
         }
         __syncthreads();
     }
+}
+
+constexpr int kSelectThreads = 256;
+
+__global__ void select_partial_kernel(
+    float *partial_values,
+    std::int32_t *partial_indices,
+    const float *values,
+    int count,
+    float *copies,
+    size_t copy_stride,
+    const std::uint32_t *selections
+) {
+    __shared__ float maxima[kSelectThreads];
+    float *copy = copies ? copies + (*selections % 2) * copy_stride : nullptr;
+    __shared__ int indices[kSelectThreads];
+    float local_max = -FLT_MAX;
+    int local_index = 0;
+    for (int index = blockIdx.x * kSelectThreads + threadIdx.x; index < count;
+         index += gridDim.x * kSelectThreads) {
+        const float value = values[index];
+        if (copy) {
+            copy[index] = value;
+        }
+        keep_greater(local_max, local_index, value, index);
+    }
+    reduce_greatest<kSelectThreads>(local_max, local_index, maxima, indices);
     if (threadIdx.x == 0) {
-        *out = indices[0];
+        partial_values[blockIdx.x] = maxima[0];
+        partial_indices[blockIdx.x] = indices[0];
+    }
+}
+
+__global__ void select_final_kernel(
+    std::int32_t *tokens,
+    std::uint32_t *selections,
+    int ring_size,
+    std::int32_t *inputs,
+    const float *partial_values,
+    const std::int32_t *partial_indices
+) {
+    __shared__ float maxima[kSelectBlocks];
+    __shared__ int indices[kSelectBlocks];
+    reduce_greatest<kSelectBlocks>(
+        partial_values[threadIdx.x], partial_indices[threadIdx.x], maxima, indices
+    );
+    if (threadIdx.x == 0) {
+        const std::int32_t token = indices[0];
+        const std::uint32_t selection = selections ? *selections : 0;
+        tokens[selection % ring_size] = token;
+        if (selections) {
+            *selections = selection + 1;
+        }
+        if (inputs) {
+            inputs[0] += inputs[1];
+            inputs[1] = 1;
+            inputs[2] = token;
+        }
     }
 }
 
@@ -805,8 +870,70 @@ void embedding_gpu(
     CUDA_CHECK(cudaGetLastError());
 }
 
-void argmax_gpu(std::int32_t *out, const float *values, int count) {
-    argmax_kernel<<<1, 256>>>(out, values, count);
+void select_token_gpu(
+    std::int32_t *tokens,
+    std::uint32_t *selections,
+    int ring_size,
+    std::int32_t *inputs,
+    float *partial_values,
+    std::int32_t *partial_indices,
+    const float *values,
+    int count,
+    float *copies,
+    size_t copy_stride
+) {
+    select_partial_kernel<<<kSelectBlocks, kSelectThreads>>>(
+        partial_values, partial_indices, values, count,
+        selections ? copies : nullptr, copy_stride, selections
+    );
     CUDA_CHECK(cudaGetLastError());
+    select_final_kernel<<<1, kSelectBlocks>>>(
+        tokens, selections, ring_size, inputs, partial_values, partial_indices
+    );
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__device__ float argmax_partial_values[kSelectBlocks];
+__device__ std::int32_t argmax_partial_indices[kSelectBlocks];
+
+void argmax_gpu(std::int32_t *out, const float *values, int count) {
+    void* partial_values = nullptr;
+    void* partial_indices = nullptr;
+    CUDA_CHECK(cudaGetSymbolAddress(&partial_values, argmax_partial_values));
+    CUDA_CHECK(cudaGetSymbolAddress(&partial_indices, argmax_partial_indices));
+    select_token_gpu(
+        out, nullptr, 1, nullptr, static_cast<float*>(partial_values),
+        static_cast<std::int32_t*>(partial_indices), values, count
+    );
+}
+
+namespace {
+
+template <typename... Kernels>
+void load_kernels(Kernels... kernels) {
+    for (const void* kernel : {reinterpret_cast<const void*>(kernels)...}) {
+        cudaFuncAttributes attributes{};
+        CUDA_CHECK(cudaFuncGetAttributes(&attributes, kernel));
+    }
+}
+
+}  // namespace
+
+extern "C" void load_kernels_cuda() {
+    load_kernels(
+        matmul_tiled<2, 2>,
+        matmul_tiled<4, 4>,
+        matvec_warp,
+        rmsnorm,
+        qk_norm_rope_cache_kernel,
+        attention_scores_kernel,
+        softmax_rows_kernel,
+        attention_output_kernel,
+        silu_multiply_kernel,
+        add_kernel,
+        embedding_kernel,
+        select_partial_kernel,
+        select_final_kernel
+    );
 }
 #undef CUDA_CHECK

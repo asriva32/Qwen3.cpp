@@ -12,6 +12,9 @@ if(QWEN3_ENABLE_CUDA)
     include(CheckLanguage)
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
+        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+            set(CMAKE_CUDA_ARCHITECTURES 75 89)
+        endif()
         enable_language(CUDA)
     else()
         message(WARNING
@@ -220,6 +223,23 @@ if(BUILD_TESTING)
             COMMAND qwen3_decode_tests ${device}
                     "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
         set_tests_properties(qwen3_decode_${device}
+            PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+
+    add_executable(qwen3_generate_tests tests/test_generate.cpp)
+    target_link_libraries(qwen3_generate_tests PRIVATE qwen3_core)
+    if(QWEN3_ENABLE_CUDA)
+        target_sources(qwen3_generate_tests PRIVATE tests/cuda_device_count.cu)
+        set_target_properties(qwen3_generate_tests PROPERTIES
+            CUDA_STANDARD 23
+            CUDA_STANDARD_REQUIRED ON
+        )
+    endif()
+    foreach(device cpu cuda)
+        add_test(NAME qwen3_generate_${device}
+            COMMAND qwen3_generate_tests ${device}
+                    "${PROJECT_SOURCE_DIR}/tests/parity/tiny.qwen3model")
+        set_tests_properties(qwen3_generate_${device}
             PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 

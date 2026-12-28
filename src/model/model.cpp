@@ -91,14 +91,16 @@ auto Model::GetConfig() const noexcept -> const Config* {
 
 auto Model::CopyLogits() const -> std::vector<float> {
     std::vector<float> logits(inference_config_->vocab_size);
-    backend_->Download(logits.data(), logits_.Data(), logits.size() * sizeof(float));
+    const float* source = launch_ahead_ ? backend_->SelectedLogits() : logits_.Get<float>();
+    backend_->Download(logits.data(), source, logits.size() * sizeof(float));
     return logits;
 }
 
 Model::Model(const ModelFile& file, int context_length, Device device, bool profile)
     : inference_config_(std::make_shared<Config>(file.GetConfig())),
       model_max_seq_len_(file.GetConfig().max_seq_len),
-      backend_(CreateBackend(device)) {
+      backend_(CreateBackend(device)),
+      device_(device) {
     if (profile) {
         auto profiler = std::make_unique<ProfilingBackend>(std::move(backend_));
         profiler_ = profiler.get();
@@ -162,10 +164,11 @@ auto Model::InitializeInference(const ModelFile& file, int context_length) -> vo
     normalized_state_ = backend_->Allocate(prefill_capacity * dim * sizeof(float));
     logits_ = backend_->Allocate(vocab_size * sizeof(float));
     state_.emplace(&GetInferenceConfig(), *backend_);
+    backend_->PrepareDecode([this] { Layers(1, true); });
     inference_mode_ = true;
 }
 
-auto Model::Forward(std::span<const std::int32_t> tokens, int pos) -> void {
+auto Model::Forward(std::span<const std::int32_t> tokens, int pos, bool last) -> void {
     const auto num_tokens = tokens.size();
     const auto& config = GetInferenceConfig();
 
@@ -180,43 +183,49 @@ auto Model::Forward(std::span<const std::int32_t> tokens, int pos) -> void {
     }
 
     backend_->SetInputs(tokens, pos);
-    const auto run = [&] {
-        backend_->Embedding(
-            hidden_state_.Get<float>(), embedding_.Get<bf16>(), config.dim,
-            static_cast<int>(num_tokens)
-        );
-
-        for (Block& block : blocks_) {
-            block.Forward(hidden_state_.Get<float>(), num_tokens, pos, *state_);
-        }
-
-        backend_->RmsNorm(
-            normalized_state_.Get<float>(),
-            hidden_state_.Get<float>(),
-            final_norm_.Get<bf16>(),
-            config.norm_eps,
-            config.dim,
-            static_cast<int>(num_tokens)
-        );
-        const auto classifier = config.tie_word_embeddings
-            ? embedding_.Get<bf16>()
-            : output_.Get<bf16>();
-        const auto* last_hidden =
-            normalized_state_.Get<float>() + static_cast<size_t>(num_tokens - 1) * config.dim;
-        backend_->Matmul(
-            logits_.Get<float>(),
-            last_hidden,
-            classifier,
-            config.vocab_size,
-            config.dim,
-            1
-        );
-    };
-    if (num_tokens == 1) {
-        backend_->RunDecode(run);
+    if (num_tokens == 1 && last) {
+        backend_->RunDecode();
     } else {
-        run();
+        Layers(num_tokens, last);
     }
+}
+
+auto Model::Layers(std::size_t num_tokens, bool last) -> void {
+    const auto& config = GetInferenceConfig();
+    backend_->Embedding(
+        hidden_state_.Get<float>(), embedding_.Get<bf16>(), config.dim,
+        static_cast<int>(num_tokens)
+    );
+
+    for (Block& block : blocks_) {
+        block.Forward(hidden_state_.Get<float>(), num_tokens, *state_);
+    }
+    if (!last) {
+        return;
+    }
+
+    backend_->RmsNorm(
+        normalized_state_.Get<float>(),
+        hidden_state_.Get<float>(),
+        final_norm_.Get<bf16>(),
+        config.norm_eps,
+        config.dim,
+        static_cast<int>(num_tokens)
+    );
+    const auto classifier = config.tie_word_embeddings
+        ? embedding_.Get<bf16>()
+        : output_.Get<bf16>();
+    const auto* last_hidden =
+        normalized_state_.Get<float>() + static_cast<size_t>(num_tokens - 1) * config.dim;
+    backend_->Matmul(
+        logits_.Get<float>(),
+        last_hidden,
+        classifier,
+        config.vocab_size,
+        config.dim,
+        1
+    );
+    backend_->SelectToken(logits_.Get<float>(), config.vocab_size);
 }
 
 auto Model::Generate(
@@ -244,6 +253,20 @@ auto Model::Generate(
         CheckTokenId(token, config.vocab_size);
     }
     const size_t batch_size = std::min(prompt_tokens.size(), kPrefillBatchSize);
+    Sampler sampler(temperature, seed);
+    std::vector<float> host_logits(config.vocab_size);
+    struct Unread {
+        Backend& backend;
+        std::size_t count = 0;
+        ~Unread() {
+            try {
+                for (; count > 0; --count) {
+                    backend.ReadToken();
+                }
+            } catch (...) {
+            }
+        }
+    } unread{*backend_};
 
     if (profiler_) {
         profiler_->Reset();
@@ -255,7 +278,9 @@ auto Model::Generate(
         const auto batch_tokens = tokens.subspan(
             i, std::min(batch_size, prompt_tokens.size() - i));
 
-        Forward(batch_tokens, static_cast<int>(i));
+        const bool last = i + batch_size >= prompt_tokens.size();
+        Forward(batch_tokens, static_cast<int>(i), last);
+        unread.count = last ? 1 : 0;
     }
     backend_->Synchronize();
     const auto prefill_end = std::chrono::steady_clock::now();
@@ -266,14 +291,19 @@ auto Model::Generate(
         profiler_->BeginPhase(ProfilePhase::Decode);
     }
     const auto decode_start = std::chrono::steady_clock::now();
-    Sampler sampler(temperature, seed);
-    std::vector<float> host_logits(config.vocab_size);
     auto pos = static_cast<int>(prompt_tokens.size());
+    std::chrono::steady_clock::time_point first_token;
+    std::chrono::steady_clock::time_point last_token;
+    launch_ahead_ = device_ == Device::GPU && profiler_ == nullptr && temperature == 0.0f;
     while (result.tokens.size() < max_generated_tokens) {
-        std::int32_t token;
-        if (temperature == 0.0f) {
-            token = backend_->Argmax(logits_.Get<float>(), config.vocab_size);
-        } else {
+        if (launch_ahead_ && result.tokens.size() + 1 < max_generated_tokens &&
+            pos < config.max_seq_len) {
+            backend_->RunDecode();
+            ++unread.count;
+        }
+        auto token = backend_->ReadToken();
+        --unread.count;
+        if (temperature != 0.0f) {
             backend_->Download(
                 host_logits.data(),
                 logits_.Get<float>(),
@@ -285,6 +315,11 @@ auto Model::Generate(
             result.stats.stopped_on_eos = true;
             break;
         }
+        const auto now = std::chrono::steady_clock::now();
+        if (result.tokens.empty()) {
+            first_token = now;
+        }
+        last_token = now;
         result.tokens.push_back(token);
         if (on_token) {
             on_token(token);
@@ -300,7 +335,14 @@ auto Model::Generate(
                 " tokens; use a larger --context-length"
             );
         }
-        Forward(std::span(&token, 1), pos++);
+        if (!launch_ahead_) {
+            if (temperature != 0.0f) {
+                backend_->SetInputs(std::span(&token, 1), pos);
+            }
+            backend_->RunDecode();
+            ++unread.count;
+        }
+        ++pos;
     }
     const auto decode_end = std::chrono::steady_clock::now();
     if (profiler_) {
@@ -312,5 +354,10 @@ auto Model::Generate(
         result.tokens.size() == max_generated_tokens;
     result.stats.decode_seconds =
         std::chrono::duration<double>(decode_end - decode_start).count();
+    result.stats.first_to_last_token_seconds =
+        std::chrono::duration<double>(last_token - first_token).count();
+    for (; unread.count > 0; --unread.count) {
+        backend_->ReadToken();
+    }
     return result;
 }
