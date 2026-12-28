@@ -710,16 +710,20 @@ __global__ void __launch_bounds__(kOutputThreads) attention_output_tiled_kernel(
 
     __shared__ float tile_values[kOutputTile][kOutputSlice];
     __shared__ float tile_scores[kOutputTile];
-    float staged[kOutputLoads];
+    constexpr int kRowsPerPass = kOutputThreads / kOutputSlice;
+    const int lane_row = threadIdx.x / kOutputSlice;
+    const int component = threadIdx.x % kOutputSlice;
+    __nv_bfloat16 staged[kOutputLoads];
     float staged_score = 0.0f;
     const auto load = [&](int base) {
+        const __nv_bfloat16 *source =
+            values + static_cast<size_t>(base + lane_row) * cache_stride + component;
+#pragma unroll
         for (int i = 0; i < kOutputLoads; ++i) {
-            const int element = threadIdx.x + i * kOutputThreads;
-            const int token = base + element / kOutputSlice;
-            const int component = element % kOutputSlice;
+            const int token = base + lane_row + i * kRowsPerPass;
             staged[i] = token < kv_len && component < width
-                ? to_float(values[static_cast<size_t>(token) * cache_stride + component])
-                : 0.0f;
+                ? source[static_cast<size_t>(i) * kRowsPerPass * cache_stride]
+                : __ushort_as_bfloat16(0);
         }
         if (threadIdx.x < kOutputTile && base + threadIdx.x < kv_len) {
             staged_score = row_scores[base + threadIdx.x];
@@ -730,9 +734,9 @@ __global__ void __launch_bounds__(kOutputThreads) attention_output_tiled_kernel(
     load(0);
     for (int base = 0; base < kv_len; base += kOutputTile) {
         __syncthreads();
+#pragma unroll
         for (int i = 0; i < kOutputLoads; ++i) {
-            const int element = threadIdx.x + i * kOutputThreads;
-            tile_values[element / kOutputSlice][element % kOutputSlice] = staged[i];
+            tile_values[lane_row + i * kRowsPerPass][component] = to_float(staged[i]);
         }
         if (threadIdx.x < kOutputTile) {
             tile_scores[threadIdx.x] = staged_score;
