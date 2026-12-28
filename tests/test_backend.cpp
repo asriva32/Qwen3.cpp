@@ -226,6 +226,30 @@ void TestMatmul(Backends& backends, int n, int m, int batch_size) {
     );
 }
 
+void TestProjectQkv(Backends& backends, int q_dim, int kv_dim, int m, int batch_size) {
+    const auto rows = static_cast<size_t>(batch_size);
+    const auto x = backends.Upload(RandomFloats(rows * m, -1.0f, 1.0f));
+    const auto wq = backends.Upload(RandomBfloats(static_cast<size_t>(q_dim) * m, -0.1f, 0.1f));
+    const auto wk = backends.Upload(RandomBfloats(static_cast<size_t>(kv_dim) * m, -0.1f, 0.1f));
+    const auto wv = backends.Upload(RandomBfloats(static_cast<size_t>(kv_dim) * m, -0.1f, 0.1f));
+    const auto q = backends.Allocate(rows * q_dim * sizeof(float));
+    const auto k = backends.Allocate(rows * kv_dim * sizeof(float));
+    const auto v = backends.Allocate(rows * kv_dim * sizeof(float));
+    RunOnBoth(backends, [&](Backend& backend, auto on) {
+        backend.ProjectQkv(
+            on(q).template Get<float>(), on(k).template Get<float>(), on(v).template Get<float>(),
+            on(x).template Get<float>(), on(wq).template Get<std::bfloat16_t>(),
+            on(wk).template Get<std::bfloat16_t>(), on(wv).template Get<std::bfloat16_t>(),
+            q_dim, kv_dim, m, batch_size
+        );
+    });
+    const auto suffix = "_" + std::to_string(q_dim) + "_" + std::to_string(kv_dim) + "x" +
+        std::to_string(m);
+    CompareFloats(backends, "project_q" + suffix, batch_size, q, rows * q_dim, kMatmul);
+    CompareFloats(backends, "project_k" + suffix, batch_size, k, rows * kv_dim, kMatmul);
+    CompareFloats(backends, "project_v" + suffix, batch_size, v, rows * kv_dim, kMatmul);
+}
+
 void TestQkNormRopeAndUpdateCache(Backends& backends, int batch_size, int pos) {
     const size_t q_count = static_cast<size_t>(batch_size) * kHeads * kHeadDim;
     const size_t kv_count = static_cast<size_t>(batch_size) * kKvHeads * kHeadDim;
@@ -443,6 +467,8 @@ void RunAll() {
         TestMatmul(backends, 384, kDim, batch_size);
         TestMatmul(backends, kDim, kHiddenDim, batch_size);
         TestMatmul(backends, 97, 40, batch_size);
+        TestProjectQkv(backends, kHeads * kHeadDim, kKvHeads * kHeadDim, kDim, batch_size);
+        TestProjectQkv(backends, 13, 5, 97, batch_size);
         for (const int pos : {0, 7}) {
             TestQkNormRopeAndUpdateCache(backends, batch_size, pos);
             TestAttention(backends, batch_size, pos);

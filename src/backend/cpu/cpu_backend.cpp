@@ -79,6 +79,16 @@ auto CpuBackend::Matmul(
     matmul_cpu(out, x, weight, n, m, batch_size);
 }
 
+auto CpuBackend::ProjectQkv(
+    float* q, float* k, float* v, const float* x,
+    const std::bfloat16_t* wq, const std::bfloat16_t* wk, const std::bfloat16_t* wv,
+    int q_dim, int kv_dim, int m, int batch_size
+) -> void {
+    matmul_cpu(q, x, wq, q_dim, m, batch_size);
+    matmul_cpu(k, x, wk, kv_dim, m, batch_size);
+    matmul_cpu(v, x, wv, kv_dim, m, batch_size);
+}
+
 auto CpuBackend::QkNormRopeAndUpdateCache(
     float* q, float* k, const float* v,
     std::bfloat16_t* cache_k, std::bfloat16_t* cache_v,

@@ -119,6 +119,16 @@ auto ProfilingBackend::Matmul(
     Time(std::format("matmul {}x{}", n, m), run);
 }
 
+auto ProfilingBackend::ProjectQkv(
+    float* q, float* k, float* v, const float* x,
+    const std::bfloat16_t* wq, const std::bfloat16_t* wk, const std::bfloat16_t* wv,
+    int q_dim, int kv_dim, int m, int batch_size
+) -> void {
+    Time("project_qkv", [&] {
+        inner_->ProjectQkv(q, k, v, x, wq, wk, wv, q_dim, kv_dim, m, batch_size);
+    });
+}
+
 auto ProfilingBackend::QkNormRopeAndUpdateCache(
     float* q, float* k, const float* v,
     std::bfloat16_t* cache_k, std::bfloat16_t* cache_v,

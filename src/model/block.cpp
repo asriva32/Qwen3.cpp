@@ -49,9 +49,11 @@ auto Block::Forward(
         norm_buffer, x, attn_norm_.Get<std::bfloat16_t>(),
         config->norm_eps, config->dim, batch_size
     );
-    backend_->Matmul(q, norm_buffer, wq_.Get<std::bfloat16_t>(), q_dim, config->dim, batch_size);
-    backend_->Matmul(k, norm_buffer, wk_.Get<std::bfloat16_t>(), kv_dim, config->dim, batch_size);
-    backend_->Matmul(v, norm_buffer, wv_.Get<std::bfloat16_t>(), kv_dim, config->dim, batch_size);
+    backend_->ProjectQkv(
+        q, k, v, norm_buffer,
+        wq_.Get<std::bfloat16_t>(), wk_.Get<std::bfloat16_t>(), wv_.Get<std::bfloat16_t>(),
+        q_dim, kv_dim, config->dim, batch_size
+    );
     backend_->QkNormRopeAndUpdateCache(
         q, k, v, cache_k, cache_v,
         q_norm_.Get<std::bfloat16_t>(), k_norm_.Get<std::bfloat16_t>(),

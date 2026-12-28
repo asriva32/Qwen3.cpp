@@ -112,6 +112,14 @@ auto CudaBackend::Matmul(
     matmul_gpu(out, x, weight, n, m, batch_size);
 }
 
+auto CudaBackend::ProjectQkv(
+    float* q, float* k, float* v, const float* x,
+    const std::bfloat16_t* wq, const std::bfloat16_t* wk, const std::bfloat16_t* wv,
+    int q_dim, int kv_dim, int m, int batch_size
+) -> void {
+    project_qkv_gpu(q, k, v, x, wq, wk, wv, q_dim, kv_dim, m, batch_size);
+}
+
 auto CudaBackend::QkNormRopeAndUpdateCache(
     float* q, float* k, const float* v,
     std::bfloat16_t* cache_k, std::bfloat16_t* cache_v,

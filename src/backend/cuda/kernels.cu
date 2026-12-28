@@ -284,6 +284,53 @@ __global__ void matvec_warp(
     }
 }
 
+__device__ float warp_dot(const float *x, const __nv_bfloat16 *weight_row, int m, int lane) {
+    float sum = 0.0f;
+    for (int column = lane; column < m; column += warpSize) {
+        sum += x[column] * to_float(weight_row[column]);
+    }
+    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+    }
+    return sum;
+}
+
+__global__ void project_qkv_warp(
+    const float *x,
+    const __nv_bfloat16 *wq,
+    const __nv_bfloat16 *wk,
+    const __nv_bfloat16 *wv,
+    float *q,
+    float *k,
+    float *v,
+    int q_dim,
+    int kv_dim,
+    int m
+) {
+    const int warp_in_block = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+    int output = blockIdx.x * (blockDim.x / warpSize) + warp_in_block;
+    const __nv_bfloat16 *weights = wq;
+    float *out = q;
+    if (output >= q_dim) {
+        output -= q_dim;
+        weights = wk;
+        out = k;
+        if (output >= kv_dim) {
+            output -= kv_dim;
+            weights = wv;
+            out = v;
+            if (output >= kv_dim) {
+                return;
+            }
+        }
+    }
+    const float sum = warp_dot(x, weights + static_cast<size_t>(output) * m, m, lane);
+    if (lane == 0) {
+        out[output] = sum;
+    }
+}
+
 __global__
 void rmsnorm(
     const float * x,
@@ -961,6 +1008,36 @@ void ffn_gpu(
     matmul_gpu(out, lin1, w2, dim, hidden_dim, batch_size);
 }
 
+void project_qkv_gpu(
+    float *q,
+    float *k,
+    float *v,
+    const float *x,
+    const std::bfloat16_t *wq,
+    const std::bfloat16_t *wk,
+    const std::bfloat16_t *wv,
+    int q_dim,
+    int kv_dim,
+    int m,
+    int batch_size
+) {
+    if (batch_size != 1) {
+        matmul_gpu(q, x, wq, q_dim, m, batch_size);
+        matmul_gpu(k, x, wk, kv_dim, m, batch_size);
+        matmul_gpu(v, x, wv, kv_dim, m, batch_size);
+        return;
+    }
+    constexpr int threads = 256;
+    constexpr int outputs_per_block = threads / 32;
+    const int outputs = q_dim + 2 * kv_dim;
+    const int blocks = (outputs + outputs_per_block - 1) / outputs_per_block;
+    project_qkv_warp<<<blocks, threads>>>(
+        x, reinterpret_cast<const __nv_bfloat16*>(wq), reinterpret_cast<const __nv_bfloat16*>(wk),
+        reinterpret_cast<const __nv_bfloat16*>(wv), q, k, v, q_dim, kv_dim, m
+    );
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void add_gpu(float *destination, const float *source, size_t count) {
     if (count == 0) {
         return;
@@ -1044,6 +1121,7 @@ extern "C" void load_kernels_cuda() {
         matmul_tiled<2, 2>,
         matmul_tiled<4, 4>,
         matvec_warp,
+        project_qkv_warp,
         rmsnorm,
         qk_norm_rope_cache_kernel,
         attention_scores_kernel,

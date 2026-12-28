@@ -36,10 +36,8 @@ void AddForwards(
     }
     const auto layers = static_cast<std::size_t>(config.n_layers);
     const int q_dim = config.n_heads * config.head_dim;
-    const int kv_dim = config.n_kv_heads * config.head_dim;
     counts["rmsnorm"] += forwards * 2 * layers + with_logits;
-    counts[MatmulName(q_dim, config.dim)] += forwards * layers;
-    counts[MatmulName(kv_dim, config.dim)] += forwards * layers * 2;
+    counts["project_qkv"] += forwards * layers;
     counts[MatmulName(config.dim, q_dim)] += forwards * layers;
     counts[MatmulName(config.vocab_size, config.dim)] += with_logits;
     counts["qk_norm_rope_cache"] += forwards * layers;
