@@ -338,7 +338,7 @@ int main() {
             return 0;
         }
         CheckRound();
-        for (const int batch_size : {2, 17, 63, 64, 65, 127, 128, 129, 511, 512, 513, 1025}) {
+        for (const int batch_size : {2, 17, 32, 33, 63, 64, 65, 127, 128, 129, 511, 512, 513, 1025}) {
             CheckProjectQkv(36, 12, 40, batch_size);
             CheckProjectQkv(13, 5, 97, batch_size);
             CheckProjectQkv(256, 64, 1024, batch_size);
