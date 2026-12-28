@@ -39,6 +39,12 @@ auto Buffer::Release() noexcept -> void {
     free_ = nullptr;
 }
 
+auto CheckInputCount(std::size_t count) -> void {
+    if (count == 0 || count > kPrefillBatchSize) {
+        throw std::invalid_argument("a forward pass takes 1 to 128 tokens");
+    }
+}
+
 auto CreateBackend(Device device) -> std::unique_ptr<Backend> {
     if (device == Device::GPU) {
 #if QWEN3_HAS_CUDA

@@ -94,7 +94,7 @@ void Check(const std::string& path, const Case& c) {
     const std::size_t chunks = (c.prompt_tokens + batch - 1) / batch;
     Counts prefill{
         {"allocate", kStateBuffers},
-        {"embedding", c.prompt_tokens},
+        {"embedding", chunks},
         {"synchronize", 1},
     };
     AddForwards(prefill, config, chunks);

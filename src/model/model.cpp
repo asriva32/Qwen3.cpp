@@ -178,15 +178,14 @@ auto Model::Forward(
         throw std::out_of_range("Tokens exceed the maximum context length");
     }
 
-    for (auto t{0uz}; t < num_tokens; ++t) {
-        const auto token = tokens[t];
+    for (const auto token : tokens) {
         CheckTokenId(token, config.vocab_size);
-        const auto* embedding_row =
-            embedding_.Get<bf16>() + static_cast<size_t>(token) * config.dim;
-        auto* destination =
-            hidden_state_.Get<float>() + static_cast<size_t>(t) * config.dim;
-        backend_->Embedding(destination, embedding_row, config.dim);
     }
+
+    backend_->SetInputs(tokens, pos);
+    backend_->Embedding(
+        hidden_state_.Get<float>(), embedding_.Get<bf16>(), config.dim, static_cast<int>(num_tokens)
+    );
 
     for (Block& block : blocks_) {
         block.Forward(hidden_state_.Get<float>(), num_tokens, pos, state);

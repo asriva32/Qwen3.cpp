@@ -224,8 +224,7 @@ void TestRopeAndCache() {
     constexpr int q_dim = 8;
     constexpr int kv_dim = 4;
     constexpr int max_seq_len = 5;
-    constexpr int position = 2;
-    constexpr int cache_position = 1;
+    constexpr std::int32_t position = 2;
     constexpr float theta = 10000.0f;
 
     const auto q = MakeInput(batch_size * q_dim);
@@ -276,6 +275,8 @@ void TestRopeAndCache() {
     CopyToDevice(device_k_norm, k_norm.data(), k_norm.size());
     CHECK_CUDA(cudaMemset(device_cache_k.data(), 0, max_seq_len * kv_dim * sizeof(std::uint16_t)));
     CHECK_CUDA(cudaMemset(device_cache_v.data(), 0, max_seq_len * kv_dim * sizeof(std::uint16_t)));
+    DeviceBuffer<std::int32_t> device_start(1);
+    CopyToDevice(device_start, &position, 1);
 
     qk_norm_rope_and_update_cache(
         device_q.data(),
@@ -286,7 +287,7 @@ void TestRopeAndCache() {
         reinterpret_cast<const std::bfloat16_t*>(device_q_norm.data()),
         reinterpret_cast<const std::bfloat16_t*>(device_k_norm.data()),
         q_dim / head_dim, kv_dim / head_dim, head_dim,
-        position, cache_position, 1.0e-6f, theta, head_dim, batch_size
+        device_start.data(), 1.0e-6f, theta, head_dim, batch_size
     );
 
     ExpectNear(expected_q, CopyFromDevice(device_q, q.size()), 2.0e-5f, 2.0e-5f, "rope q");
@@ -300,7 +301,7 @@ void TestRopeAndCache() {
     );
     for (int token = 0; token < batch_size; ++token) {
         for (int i = 0; i < kv_dim; ++i) {
-            const auto cache_index = (cache_position + token) * kv_dim + i;
+            const auto cache_index = (position + token) * kv_dim + i;
             const float expected_cache_k = static_cast<float>(
                 static_cast<std::bfloat16_t>(expected_k[token * kv_dim + i])
             );
@@ -334,7 +335,7 @@ void TestAttention(
     int head_dim,
     int n_heads,
     int n_kv_heads,
-    int kv_len_start,
+    int pos,
     int max_seq_len
 ) {
     const int q_dim = n_heads * head_dim;
@@ -358,7 +359,7 @@ void TestAttention(
                     kv_head * head_dim,
                 reinterpret_cast<const std::bfloat16_t*>(v.data()) +
                     kv_head * head_dim,
-                head_dim, n_kv_heads, kv_len_start + batch
+                head_dim, n_kv_heads, pos + 1 + batch
             );
         }
     }
@@ -371,11 +372,13 @@ void TestAttention(
     CopyToDevice(device_q, q.data(), q.size());
     CopyToDevice(device_k, k.data(), k.size());
     CopyToDevice(device_v, v.data(), v.size());
+    DeviceBuffer<std::int32_t> device_start(1);
+    CopyToDevice(device_start, &pos, 1);
     attn_gpu(
         device_output.data(), device_scores.data(), device_q.data(),
         reinterpret_cast<const std::bfloat16_t*>(device_k.data()),
         reinterpret_cast<const std::bfloat16_t*>(device_v.data()),
-        head_dim, n_heads, n_kv_heads, kv_len_start, max_seq_len, batch_size
+        head_dim, n_heads, n_kv_heads, device_start.data(), max_seq_len, batch_size
     );
     ExpectNear(
         expected,
@@ -441,19 +444,34 @@ void TestFfnAndAdd() {
 }
 
 void TestEmbedding() {
-    constexpr int dim = 19;
-    const auto embedding = MakeBfloatInput(dim);
-    const auto expected = BfloatToFloat(embedding);
-    DeviceBuffer<std::uint16_t> device_embedding(dim);
-    DeviceBuffer<float> device_output(dim);
-    CopyToDevice(device_embedding, embedding.data(), embedding.size());
+    constexpr int dim = 20;
+    constexpr int rows = 3;
+    const std::vector<std::int32_t> tokens = {2, 0, 2, 1};
+    const auto batch_size = static_cast<int>(tokens.size());
+    const auto table = MakeBfloatInput(rows * dim);
+    const auto embedding = BfloatToFloat(table);
+    std::vector<float> expected;
+    for (const auto token : tokens) {
+        expected.insert(
+            expected.end(),
+            embedding.begin() + token * dim,
+            embedding.begin() + (token + 1) * dim
+        );
+    }
+    DeviceBuffer<std::uint16_t> device_embedding(table.size());
+    DeviceBuffer<std::int32_t> device_tokens(tokens.size());
+    DeviceBuffer<float> device_output(expected.size());
+    CopyToDevice(device_embedding, table.data(), table.size());
+    CopyToDevice(device_tokens, tokens.data(), tokens.size());
     embedding_gpu(
         device_output.data(),
         reinterpret_cast<const std::bfloat16_t*>(device_embedding.data()),
-        dim
+        device_tokens.data(),
+        dim,
+        batch_size
     );
     ExpectNear(
-        expected, CopyFromDevice(device_output, dim),
+        expected, CopyFromDevice(device_output, expected.size()),
         0.0f, 0.0f, "embedding"
     );
 }
@@ -491,9 +509,9 @@ int main() {
             TestMatmul(97, 40, batch_size);
         }
         TestRopeAndCache();
-        TestAttention(2, 4, 4, 2, 2, 4);
-        TestAttention(1, 128, 4, 2, 299, 320);
-        TestAttention(3, 128, 4, 2, 300, 320);
+        TestAttention(2, 4, 4, 2, 1, 4);
+        TestAttention(1, 128, 4, 2, 298, 320);
+        TestAttention(3, 128, 4, 2, 299, 320);
         TestFfnAndAdd();
         TestEmbedding();
         TestArgmax();

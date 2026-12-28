@@ -1,10 +1,21 @@
 #include "cuda_backend.h"
 
+#include <algorithm>
+
 #include "cuda_kernels.h"
 
-CudaBackend::CudaBackend() {
+namespace {
+
+constexpr std::size_t kInputsSize = (1 + kPrefillBatchSize) * sizeof(std::int32_t);
+
+}  // namespace
+
+CudaBackend::CudaBackend() : inputs_copied_(nullptr, destroy_event_cuda) {
     set_cuda_device(0);
     argmax_result_ = Allocate(sizeof(std::int32_t));
+    inputs_ = Allocate(kInputsSize);
+    staged_inputs_ = Buffer(allocate_pinned_cuda(kInputsSize), kInputsSize, free_pinned_cuda);
+    inputs_copied_.reset(create_event_cuda());
 }
 
 auto CudaBackend::Allocate(std::size_t size) -> Buffer {
@@ -23,8 +34,21 @@ auto CudaBackend::Synchronize() -> void {
     synchronize_cuda();
 }
 
-auto CudaBackend::Embedding(float* out, const std::bfloat16_t* row, int dim) -> void {
-    embedding_gpu(out, row, dim);
+auto CudaBackend::SetInputs(std::span<const std::int32_t> tokens, int pos) -> void {
+    CheckInputCount(tokens.size());
+    wait_event_cuda(inputs_copied_.get());
+    auto* staged = staged_inputs_.Get<std::int32_t>();
+    staged[0] = pos;
+    std::ranges::copy(tokens, staged + 1);
+    upload_async_cuda(
+        inputs_.Data(), staged, (1 + tokens.size()) * sizeof(std::int32_t), inputs_copied_.get()
+    );
+}
+
+auto CudaBackend::Embedding(
+    float* out, const std::bfloat16_t* table, int dim, int batch_size
+) -> void {
+    embedding_gpu(out, table, inputs_.Get<std::int32_t>() + 1, dim, batch_size);
 }
 
 auto CudaBackend::RmsNorm(
@@ -45,12 +69,12 @@ auto CudaBackend::QkNormRopeAndUpdateCache(
     float* q, float* k, const float* v,
     std::bfloat16_t* cache_k, std::bfloat16_t* cache_v,
     const std::bfloat16_t* q_norm, const std::bfloat16_t* k_norm,
-    int n_heads, int n_kv_heads, int head_dim, int pos,
+    int n_heads, int n_kv_heads, int head_dim,
     float eps, float theta, int rotary_dim, int batch_size
 ) -> void {
     qk_norm_rope_and_update_cache(
         q, k, v, cache_k, cache_v, q_norm, k_norm,
-        n_heads, n_kv_heads, head_dim, pos, pos,
+        n_heads, n_kv_heads, head_dim, inputs_.Get<std::int32_t>(),
         eps, theta, rotary_dim, batch_size
     );
 }
@@ -58,12 +82,12 @@ auto CudaBackend::QkNormRopeAndUpdateCache(
 auto CudaBackend::Attention(
     float* out, float* scores, const float* q,
     const std::bfloat16_t* cache_k, const std::bfloat16_t* cache_v,
-    int head_dim, int n_heads, int n_kv_heads, int pos,
+    int head_dim, int n_heads, int n_kv_heads,
     int max_seq_len, int batch_size
 ) -> void {
     attn_gpu(
         out, scores, q, cache_k, cache_v,
-        head_dim, n_heads, n_kv_heads, pos + 1, max_seq_len, batch_size
+        head_dim, n_heads, n_kv_heads, inputs_.Get<std::int32_t>(), max_seq_len, batch_size
     );
 }
 

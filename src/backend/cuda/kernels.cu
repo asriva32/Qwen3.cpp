@@ -63,6 +63,41 @@ extern "C" void synchronize_cuda() {
     CUDA_CHECK(cudaDeviceSynchronize());
 }
 
+extern "C" void* allocate_pinned_cuda(size_t size) {
+    void* host = nullptr;
+    CUDA_CHECK(cudaMallocHost(&host, size));
+    return host;
+}
+
+extern "C" void free_pinned_cuda(void* host) {
+    if (host == nullptr) {
+        return;
+    }
+    CUDA_CHECK(cudaFreeHost(host));
+}
+
+extern "C" void* create_event_cuda() {
+    cudaEvent_t event = nullptr;
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    return event;
+}
+
+extern "C" void destroy_event_cuda(void* event) {
+    if (event == nullptr) {
+        return;
+    }
+    CUDA_CHECK(cudaEventDestroy(static_cast<cudaEvent_t>(event)));
+}
+
+extern "C" void wait_event_cuda(void* event) {
+    CUDA_CHECK(cudaEventSynchronize(static_cast<cudaEvent_t>(event)));
+}
+
+extern "C" void upload_async_cuda(void* device, const void* host, size_t size, void* copied) {
+    CUDA_CHECK(cudaMemcpyAsync(device, host, size, cudaMemcpyHostToDevice, 0));
+    CUDA_CHECK(cudaEventRecord(static_cast<cudaEvent_t>(copied), 0));
+}
+
 __device__ inline float to_float(__nv_bfloat16 val) {
     return __bfloat162float(val);
 }
@@ -276,13 +311,13 @@ __global__ void qk_norm_rope_cache_kernel(
     int n_heads,
     int n_kv_heads,
     int head_dim,
-    int pos,
-    int kv_pos,
+    const std::int32_t *start,
     float norm_eps,
     float theta,
     int rotary_dim,
     int batch_size
 ) {
+    const int pos = *start;
     const int row = blockIdx.x;
     const int q_rows = batch_size * n_heads;
     const bool is_query = row < q_rows;
@@ -331,7 +366,7 @@ __global__ void qk_norm_rope_cache_kernel(
         if (!is_query) {
             const int kv_dim = n_kv_heads * head_dim;
             const auto cache_base =
-                (static_cast<size_t>(kv_pos) + token) * kv_dim +
+                (static_cast<size_t>(pos) + token) * kv_dim +
                 head * head_dim;
             cache_k[cache_base + first_index] = to_bfloat(first);
             cache_k[cache_base + second_index] = to_bfloat(second);
@@ -351,7 +386,7 @@ __global__ void qk_norm_rope_cache_kernel(
         if (!is_query) {
             const int kv_dim = n_kv_heads * head_dim;
             const auto cache_index =
-                (static_cast<size_t>(kv_pos) + token) * kv_dim +
+                (static_cast<size_t>(pos) + token) * kv_dim +
                 head * head_dim + last;
             cache_k[cache_index] = to_bfloat(normalized);
             cache_v[cache_index] = to_bfloat(
@@ -368,7 +403,7 @@ __global__ void attention_scores_kernel(
     int head_dim,
     int n_heads,
     int n_kv_heads,
-    int kv_len_start,
+    const std::int32_t *start,
     int max_seq_len,
     int batch_size
 ) {
@@ -379,7 +414,7 @@ __global__ void attention_scores_kernel(
         return;
     }
     const int kv_head = head / (n_heads / n_kv_heads);
-    const int kv_len = kv_len_start + batch;
+    const int kv_len = *start + 1 + batch;
     const int cache_stride = n_kv_heads * head_dim;
     const float scale = rsqrtf(static_cast<float>(head_dim));
     const float *query = q + static_cast<size_t>(row) * head_dim;
@@ -407,7 +442,7 @@ __global__ void attention_scores_kernel(
 __global__ void softmax_rows_kernel(
     float *scores,
     int n_heads,
-    int kv_len_start,
+    const std::int32_t *start,
     int max_seq_len,
     int batch_size
 ) {
@@ -416,7 +451,7 @@ __global__ void softmax_rows_kernel(
     if (batch >= batch_size) {
         return;
     }
-    const int kv_len = kv_len_start + batch;
+    const int kv_len = *start + 1 + batch;
     float *row_scores = scores + static_cast<size_t>(row) * max_seq_len;
     extern __shared__ float scratch[];
 
@@ -463,7 +498,7 @@ __global__ void attention_output_kernel(
     int head_dim,
     int n_heads,
     int n_kv_heads,
-    int kv_len_start,
+    const std::int32_t *start,
     int max_seq_len,
     int batch_size
 ) {
@@ -479,7 +514,7 @@ __global__ void attention_output_kernel(
     const int batch = row / n_heads;
     const int head = row % n_heads;
     const int kv_head = head / (n_heads / n_kv_heads);
-    const int kv_len = kv_len_start + batch;
+    const int kv_len = *start + 1 + batch;
     const int cache_stride = n_kv_heads * head_dim;
     const float *row_scores = scores + static_cast<size_t>(row) * max_seq_len;
 
@@ -511,12 +546,14 @@ __global__ void add_kernel(float *destination, const float *source, size_t count
 
 __global__ void embedding_kernel(
     float *out,
-    const __nv_bfloat16 *embedding_row,
+    const __nv_bfloat16 *table,
+    const std::int32_t *tokens,
     int dim
 ) {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index < dim) {
-        out[index] = to_float(embedding_row[index]);
+        const auto *row = table + static_cast<size_t>(tokens[blockIdx.y]) * dim;
+        out[static_cast<size_t>(blockIdx.y) * dim + index] = to_float(row[index]);
     }
 }
 
@@ -610,8 +647,7 @@ void qk_norm_rope_and_update_cache(
     int n_heads,
     int n_kv_heads,
     int head_dim,
-    int pos,
-    int kv_pos,
+    const std::int32_t *start,
     float norm_eps,
     float theta,
     int rotary_dim,
@@ -630,8 +666,7 @@ void qk_norm_rope_and_update_cache(
         n_heads,
         n_kv_heads,
         head_dim,
-        pos,
-        kv_pos,
+        start,
         norm_eps,
         theta,
         rotary_dim,
@@ -649,7 +684,7 @@ void attn_gpu(
     int head_dim,
     int n_heads,
     int n_kv_heads,
-    int kv_len_start,
+    const std::int32_t *start,
     int max_seq_len,
     int batch_size
 ) {
@@ -662,13 +697,13 @@ void attn_gpu(
         head_dim,
         n_heads,
         n_kv_heads,
-        kv_len_start,
+        start,
         max_seq_len,
         batch_size
     );
     CUDA_CHECK(cudaGetLastError());
     softmax_rows_kernel<<<rows, threads, threads * sizeof(float)>>>(
-        atth, n_heads, kv_len_start, max_seq_len, batch_size
+        atth, n_heads, start, max_seq_len, batch_size
     );
     CUDA_CHECK(cudaGetLastError());
     const auto count = static_cast<size_t>(rows) * head_dim;
@@ -680,7 +715,7 @@ void attn_gpu(
         head_dim,
         n_heads,
         n_kv_heads,
-        kv_len_start,
+        start,
         max_seq_len,
         batch_size
     );
@@ -721,14 +756,17 @@ void add_gpu(float *destination, const float *source, size_t count) {
 
 void embedding_gpu(
     float *out,
-    const std::bfloat16_t *embedding_row,
-    int dim
+    const std::bfloat16_t *table,
+    const std::int32_t *tokens,
+    int dim,
+    int batch_size
 ) {
     constexpr int threads = 256;
-    const int blocks = (dim + threads - 1) / threads;
+    const dim3 blocks((dim + threads - 1) / threads, batch_size);
     embedding_kernel<<<blocks, threads>>>(
         out,
-        reinterpret_cast<const __nv_bfloat16*>(embedding_row),
+        reinterpret_cast<const __nv_bfloat16*>(table),
+        tokens,
         dim
     );
     CUDA_CHECK(cudaGetLastError());

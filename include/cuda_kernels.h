@@ -10,14 +10,20 @@ extern "C" void free_cuda(void* device);
 extern "C" void set_cuda_device(int device);
 extern "C" void download_cuda(void* host, const void* device, size_t size);
 extern "C" void synchronize_cuda();
+extern "C" void* allocate_pinned_cuda(size_t size);
+extern "C" void free_pinned_cuda(void* host);
+extern "C" void* create_event_cuda();
+extern "C" void destroy_event_cuda(void* event);
+extern "C" void wait_event_cuda(void* event);
+extern "C" void upload_async_cuda(void* device, const void* host, size_t size, void* copied);
 
 void  rmsnorm_gpu(float *out, const float *x, const std::bfloat16_t *weights, float eps, int n, int batch_size = 1);
 void  matmul_gpu(float *out, const float *x, const std::bfloat16_t *y, int n, int m, int batch_size = 1);
-void  qk_norm_rope_and_update_cache(float *q, float *k, const float *v, std::bfloat16_t *cache_k, std::bfloat16_t *cache_v, const std::bfloat16_t *q_norm, const std::bfloat16_t *k_norm, int n_heads, int n_kv_heads, int head_dim, int pos, int kv_pos, float norm_eps, float theta, int rotary_dim, int batch_size = 1);
+void  qk_norm_rope_and_update_cache(float *q, float *k, const float *v, std::bfloat16_t *cache_k, std::bfloat16_t *cache_v, const std::bfloat16_t *q_norm, const std::bfloat16_t *k_norm, int n_heads, int n_kv_heads, int head_dim, const std::int32_t *start, float norm_eps, float theta, int rotary_dim, int batch_size = 1);
 void  ffn_gpu(float *out, float *lin1, float *lin2, const float *x, const std::bfloat16_t *w1, const std::bfloat16_t *w2, const std::bfloat16_t *w3, int hidden_dim, int dim, int batch_size = 1);
-void  attn_gpu(float *out, float *atth, const float *q, const std::bfloat16_t *k, const std::bfloat16_t *v, int head_dim, int n_heads, int n_kv_heads, int kv_len_start, int max_seq_len, int batch_size = 1);
+void  attn_gpu(float *out, float *atth, const float *q, const std::bfloat16_t *k, const std::bfloat16_t *v, int head_dim, int n_heads, int n_kv_heads, const std::int32_t *start, int max_seq_len, int batch_size = 1);
 void  add_gpu(float *destination, const float *source, size_t count);
-void  embedding_gpu(float *out, const std::bfloat16_t *embedding_row, int dim);
+void  embedding_gpu(float *out, const std::bfloat16_t *table, const std::int32_t *tokens, int dim, int batch_size);
 void  argmax_gpu(std::int32_t *out, const float *values, int count);
 
 #endif

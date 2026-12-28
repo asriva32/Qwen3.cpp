@@ -64,12 +64,12 @@ auto Block::Forward(
     backend_->QkNormRopeAndUpdateCache(
         q, k, v, cache_k, cache_v,
         q_norm_.Get<std::bfloat16_t>(), k_norm_.Get<std::bfloat16_t>(),
-        config->n_heads, config->n_kv_heads, config->head_dim, pos,
+        config->n_heads, config->n_kv_heads, config->head_dim,
         config->norm_eps, config->rope_theta, config->rotary_dim, batch_size
     );
     backend_->Attention(
         attn_output, attn_scores, q, cache_k, cache_v,
-        config->head_dim, config->n_heads, config->n_kv_heads, pos,
+        config->head_dim, config->n_heads, config->n_kv_heads,
         config->max_seq_len, batch_size
     );
     backend_->Matmul(
