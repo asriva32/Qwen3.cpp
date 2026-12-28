@@ -13,7 +13,8 @@ public:
     void Synchronize() override;
 
     void SetInputs(std::span<const std::int32_t> tokens, int pos) override;
-    void RunDecode(const std::function<void()>& operations) override;
+    void PrepareDecode(std::function<void()> operations) override;
+    void RunDecode() override;
     void Embedding(
         float* out, const std::bfloat16_t* table, int dim, int batch_size
     ) override;

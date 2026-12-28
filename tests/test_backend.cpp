@@ -337,6 +337,38 @@ void TestArgmax(Backends& backends, int count, bool tie) {
     }
 }
 
+void TestDecodeGraph(Backends& backends) {
+    Backend& cuda = backends.Cuda();
+    bool rejected = false;
+    try {
+        cuda.RunDecode();
+    } catch (const std::logic_error&) {
+        rejected = true;
+    }
+    const std::vector<float> ones(kDim, 1.0f);
+    const auto destination = backends.Upload(std::vector<float>(kDim, 0.0f));
+    const auto source = backends.Upload(ones);
+    cuda.PrepareDecode([&] {
+        cuda.Add(destination.cuda.Get<float>(), source.cuda.Get<float>(), kDim);
+    });
+    std::vector<float> after_prepare(kDim);
+    cuda.Synchronize();
+    cuda.Download(after_prepare.data(), destination.cuda.Data(), kDim * sizeof(float));
+    cuda.RunDecode();
+    cuda.RunDecode();
+    std::vector<float> after_runs(kDim);
+    cuda.Synchronize();
+    cuda.Download(after_runs.data(), destination.cuda.Data(), kDim * sizeof(float));
+    const bool recorded = std::ranges::all_of(after_prepare, [](float v) { return v == 0.0f; });
+    const bool replayed = std::ranges::all_of(after_runs, [](float v) { return v == 2.0f; });
+    std::cout << "backend-err decode_graph rejected=" << rejected << " recorded=" << recorded
+              << " replayed=" << replayed << '\n';
+    if (!rejected || !recorded || !replayed) {
+        std::cout << "FAILED decode_graph\n";
+        ++failures;
+    }
+}
+
 void RunAll() {
     Backends backends;
     for (const int batch_size : {1, 19}) {
@@ -355,6 +387,7 @@ void RunAll() {
     TestArgmax(backends, 151936, false);
     TestArgmax(backends, 151936, true);
     TestArgmax(backends, 97, true);
+    TestDecodeGraph(backends);
 }
 
 }  // namespace

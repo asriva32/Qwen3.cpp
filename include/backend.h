@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 #include <stdfloat>
+#include <utility>
 #include "utils.h"
 
 inline constexpr std::size_t kPrefillBatchSize = 128;
@@ -56,9 +57,10 @@ public:
     virtual void Synchronize() = 0;
 
     virtual void SetInputs(std::span<const std::int32_t> tokens, int pos) = 0;
-    virtual void RunDecode(const std::function<void()>& operations) {
-        operations();
+    virtual void PrepareDecode(std::function<void()> operations) {
+        decode_ = std::move(operations);
     }
+    virtual void RunDecode();
     virtual void Embedding(
         float* out, const std::bfloat16_t* table, int dim, int batch_size
     ) = 0;
@@ -90,6 +92,9 @@ public:
     ) = 0;
     virtual void Add(float* destination, const float* source, std::size_t count) = 0;
     virtual std::int32_t Argmax(const float* values, int count) = 0;
+
+private:
+    std::function<void()> decode_;
 };
 
 std::unique_ptr<Backend> CreateBackend(Device device);

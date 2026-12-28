@@ -162,6 +162,7 @@ auto Model::InitializeInference(const ModelFile& file, int context_length) -> vo
     normalized_state_ = backend_->Allocate(prefill_capacity * dim * sizeof(float));
     logits_ = backend_->Allocate(vocab_size * sizeof(float));
     state_.emplace(&GetInferenceConfig(), *backend_);
+    backend_->PrepareDecode([this] { Layers(1); });
     inference_mode_ = true;
 }
 
@@ -180,43 +181,45 @@ auto Model::Forward(std::span<const std::int32_t> tokens, int pos) -> void {
     }
 
     backend_->SetInputs(tokens, pos);
-    const auto run = [&] {
-        backend_->Embedding(
-            hidden_state_.Get<float>(), embedding_.Get<bf16>(), config.dim,
-            static_cast<int>(num_tokens)
-        );
-
-        for (Block& block : blocks_) {
-            block.Forward(hidden_state_.Get<float>(), num_tokens, pos, *state_);
-        }
-
-        backend_->RmsNorm(
-            normalized_state_.Get<float>(),
-            hidden_state_.Get<float>(),
-            final_norm_.Get<bf16>(),
-            config.norm_eps,
-            config.dim,
-            static_cast<int>(num_tokens)
-        );
-        const auto classifier = config.tie_word_embeddings
-            ? embedding_.Get<bf16>()
-            : output_.Get<bf16>();
-        const auto* last_hidden =
-            normalized_state_.Get<float>() + static_cast<size_t>(num_tokens - 1) * config.dim;
-        backend_->Matmul(
-            logits_.Get<float>(),
-            last_hidden,
-            classifier,
-            config.vocab_size,
-            config.dim,
-            1
-        );
-    };
     if (num_tokens == 1) {
-        backend_->RunDecode(run);
+        backend_->RunDecode();
     } else {
-        run();
+        Layers(num_tokens);
     }
+}
+
+auto Model::Layers(std::size_t num_tokens) -> void {
+    const auto& config = GetInferenceConfig();
+    backend_->Embedding(
+        hidden_state_.Get<float>(), embedding_.Get<bf16>(), config.dim,
+        static_cast<int>(num_tokens)
+    );
+
+    for (Block& block : blocks_) {
+        block.Forward(hidden_state_.Get<float>(), num_tokens, *state_);
+    }
+
+    backend_->RmsNorm(
+        normalized_state_.Get<float>(),
+        hidden_state_.Get<float>(),
+        final_norm_.Get<bf16>(),
+        config.norm_eps,
+        config.dim,
+        static_cast<int>(num_tokens)
+    );
+    const auto classifier = config.tie_word_embeddings
+        ? embedding_.Get<bf16>()
+        : output_.Get<bf16>();
+    const auto* last_hidden =
+        normalized_state_.Get<float>() + static_cast<size_t>(num_tokens - 1) * config.dim;
+    backend_->Matmul(
+        logits_.Get<float>(),
+        last_hidden,
+        classifier,
+        config.vocab_size,
+        config.dim,
+        1
+    );
 }
 
 auto Model::Generate(

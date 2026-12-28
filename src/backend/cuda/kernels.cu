@@ -809,4 +809,32 @@ void argmax_gpu(std::int32_t *out, const float *values, int count) {
     argmax_kernel<<<1, 256>>>(out, values, count);
     CUDA_CHECK(cudaGetLastError());
 }
+namespace {
+
+template <typename... Kernels>
+void load_kernels(Kernels... kernels) {
+    for (const void* kernel : {reinterpret_cast<const void*>(kernels)...}) {
+        cudaFuncAttributes attributes{};
+        CUDA_CHECK(cudaFuncGetAttributes(&attributes, kernel));
+    }
+}
+
+}  // namespace
+
+extern "C" void load_kernels_cuda() {
+    load_kernels(
+        matmul_tiled<2, 2>,
+        matmul_tiled<4, 4>,
+        matvec_warp,
+        rmsnorm,
+        qk_norm_rope_cache_kernel,
+        attention_scores_kernel,
+        softmax_rows_kernel,
+        attention_output_kernel,
+        silu_multiply_kernel,
+        add_kernel,
+        embedding_kernel,
+        argmax_kernel
+    );
+}
 #undef CUDA_CHECK

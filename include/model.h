@@ -65,6 +65,7 @@ public:
 private:
     void InitializeInference(const ModelFile& file, int context_length);
     void Forward(std::span<const std::int32_t> tokens, int pos);
+    void Layers(std::size_t num_tokens);
 
     std::shared_ptr<Config> inference_config_;
     int model_max_seq_len_ = 0;

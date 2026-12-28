@@ -20,7 +20,6 @@ Block::Block(Config* config, Backend& backend)
 auto Block::Forward(
     float* x,
     size_t num_tokens,
-    int pos,
     State& state
 ) -> void {
     if (!x) {
@@ -28,14 +27,6 @@ auto Block::Forward(
     }
     if (num_tokens == 0) {
         throw std::invalid_argument("Forward requires at least one token");
-    }
-    if (pos < 0) {
-        throw std::out_of_range("Token position must not be negative");
-    }
-    const auto start = static_cast<size_t>(pos);
-    const auto context_length = static_cast<size_t>(config->max_seq_len);
-    if (start > context_length || num_tokens > context_length - start) {
-        throw std::out_of_range("Tokens exceed the maximum context length");
     }
     if (num_tokens > state.batch_capacity) {
         throw std::length_error("Tokens exceed the State batch capacity");
