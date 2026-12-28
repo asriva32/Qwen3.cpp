@@ -190,7 +190,7 @@ auto Model::Forward(std::span<const std::int32_t> tokens, int pos, bool last) ->
     }
 }
 
-auto Model::Layers(std::size_t num_tokens, bool select) -> void {
+auto Model::Layers(std::size_t num_tokens, bool last) -> void {
     const auto& config = GetInferenceConfig();
     backend_->Embedding(
         hidden_state_.Get<float>(), embedding_.Get<bf16>(), config.dim,
@@ -199,6 +199,9 @@ auto Model::Layers(std::size_t num_tokens, bool select) -> void {
 
     for (Block& block : blocks_) {
         block.Forward(hidden_state_.Get<float>(), num_tokens, *state_);
+    }
+    if (!last) {
+        return;
     }
 
     backend_->RmsNorm(
@@ -222,9 +225,7 @@ auto Model::Layers(std::size_t num_tokens, bool select) -> void {
         config.dim,
         1
     );
-    if (select) {
-        backend_->SelectToken(logits_.Get<float>(), config.vocab_size);
-    }
+    backend_->SelectToken(logits_.Get<float>(), config.vocab_size);
 }
 
 auto Model::Generate(
