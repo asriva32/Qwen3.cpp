@@ -114,6 +114,10 @@ by 16 fixed greedy decode steps. The binary was built with
 `CMAKE_BUILD_TYPE=Release` and `QWEN3_NATIVE_ARCH=ON`; generation used
 `--context-length 512 --max-tokens 16 --no-eos --greedy --threads 8`.
 
+These figures predate the current decode statistic. They divide all generated
+tokens by the whole decode phase. The executable now divides the steps between
+the first and last generated token by the time between them.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
