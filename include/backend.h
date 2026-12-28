@@ -93,6 +93,10 @@ public:
     virtual void Add(float* destination, const float* source, std::size_t count) = 0;
     virtual void SelectToken(const float* logits, int count) = 0;
     virtual std::int32_t ReadToken() = 0;
+    // The logits behind the last token ReadToken returned, kept while the next step runs.
+    virtual const float* SelectedLogits() {
+        return nullptr;
+    }
 
 private:
     std::function<void()> decode_;

@@ -362,9 +362,22 @@ void TestSelectedTokenIsNextInput(Backends& backends) {
             on(out).template Get<float>(), on(table).template Get<std::bfloat16_t>(), kDim, 1
         );
     });
+    const auto selected_logits = [&](Backend& backend) {
+        std::vector<float> logits(kVocab);
+        backend.Download(logits.data(), backend.SelectedLogits(), kVocab * sizeof(float));
+        return logits;
+    };
     for (Backend* backend : {&backends.Cpu(), &backends.Cuda()}) {
         const auto first_token = backend->ReadToken();
+        const bool first_kept =
+            backend == &backends.Cpu() || selected_logits(*backend) == first;
         const auto second_token = backend->ReadToken();
+        const bool second_kept =
+            backend == &backends.Cpu() || selected_logits(*backend) == second;
+        if (!first_kept || !second_kept) {
+            std::cout << "FAILED selected_logits\n";
+            ++failures;
+        }
         bool rejected = false;
         try {
             backend->ReadToken();

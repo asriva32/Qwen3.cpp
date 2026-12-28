@@ -80,6 +80,8 @@ private:
     Buffer normalized_state_;
     Buffer logits_;
     std::optional<State> state_;
+    Device device_;
+    bool launch_ahead_ = false;
     bool inference_mode_ = false;
 };
 

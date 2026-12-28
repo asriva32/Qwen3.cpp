@@ -48,6 +48,16 @@ extern "C" void* allocate_cuda_zeroed(size_t size) {
     return device;
 }
 
+extern "C" void* allocate_cuda_uncaptured(size_t size) {
+    auto mode = cudaStreamCaptureModeRelaxed;
+    CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+    void* device = nullptr;
+    const cudaError_t allocated = cudaMalloc(&device, size);
+    CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+    CUDA_CHECK(allocated);
+    return device;
+}
+
 extern "C" void free_cuda(void* device) {
     if (device == nullptr) {
         return;
@@ -629,15 +639,23 @@ __global__ void select_partial_kernel(
     float *partial_values,
     std::int32_t *partial_indices,
     const float *values,
-    int count
+    int count,
+    float *copies,
+    size_t copy_stride,
+    const std::uint32_t *selections
 ) {
     __shared__ float maxima[kSelectThreads];
+    float *copy = copies ? copies + (*selections % 2) * copy_stride : nullptr;
     __shared__ int indices[kSelectThreads];
     float local_max = -FLT_MAX;
     int local_index = 0;
     for (int index = blockIdx.x * kSelectThreads + threadIdx.x; index < count;
          index += gridDim.x * kSelectThreads) {
-        keep_greater(local_max, local_index, values[index], index);
+        const float value = values[index];
+        if (copy) {
+            copy[index] = value;
+        }
+        keep_greater(local_max, local_index, value, index);
     }
     reduce_greatest<kSelectThreads>(local_max, local_index, maxima, indices);
     if (threadIdx.x == 0) {
@@ -860,10 +878,13 @@ void select_token_gpu(
     float *partial_values,
     std::int32_t *partial_indices,
     const float *values,
-    int count
+    int count,
+    float *copies,
+    size_t copy_stride
 ) {
     select_partial_kernel<<<kSelectBlocks, kSelectThreads>>>(
-        partial_values, partial_indices, values, count
+        partial_values, partial_indices, values, count,
+        selections ? copies : nullptr, copy_stride, selections
     );
     CUDA_CHECK(cudaGetLastError());
     select_final_kernel<<<1, kSelectBlocks>>>(

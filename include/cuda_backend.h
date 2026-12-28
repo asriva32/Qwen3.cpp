@@ -49,6 +49,7 @@ public:
     void Add(float* destination, const float* source, std::size_t count) override;
     void SelectToken(const float* logits, int count) override;
     std::int32_t ReadToken() override;
+    const float* SelectedLogits() override;
 
 private:
     using Handle = std::unique_ptr<void, void (*)(void*)>;
@@ -58,6 +59,7 @@ private:
     Buffer inputs_;
     Buffer selection_;
     Buffer read_tokens_;
+    Buffer selected_logits_;
     std::vector<Handle> tokens_ready_;
     std::uint64_t selected_ = 0;
     std::uint64_t read_ = 0;

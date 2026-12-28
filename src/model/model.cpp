@@ -91,14 +91,16 @@ auto Model::GetConfig() const noexcept -> const Config* {
 
 auto Model::CopyLogits() const -> std::vector<float> {
     std::vector<float> logits(inference_config_->vocab_size);
-    backend_->Download(logits.data(), logits_.Data(), logits.size() * sizeof(float));
+    const float* source = launch_ahead_ ? backend_->SelectedLogits() : logits_.Get<float>();
+    backend_->Download(logits.data(), source, logits.size() * sizeof(float));
     return logits;
 }
 
 Model::Model(const ModelFile& file, int context_length, Device device, bool profile)
     : inference_config_(std::make_shared<Config>(file.GetConfig())),
       model_max_seq_len_(file.GetConfig().max_seq_len),
-      backend_(CreateBackend(device)) {
+      backend_(CreateBackend(device)),
+      device_(device) {
     if (profile) {
         auto profiler = std::make_unique<ProfilingBackend>(std::move(backend_));
         profiler_ = profiler.get();
@@ -275,10 +277,24 @@ auto Model::Generate(
     Sampler sampler(temperature, seed);
     std::vector<float> host_logits(config.vocab_size);
     auto pos = static_cast<int>(prompt_tokens.size());
-    std::size_t unread = 1;
+    launch_ahead_ = device_ == Device::GPU && profiler_ == nullptr && temperature == 0.0f;
+    struct Unread {
+        Backend& backend;
+        std::size_t count = 1;
+        ~Unread() {
+            for (; count > 0; --count) {
+                backend.ReadToken();
+            }
+        }
+    } unread{*backend_};
     while (result.tokens.size() < max_generated_tokens) {
+        if (launch_ahead_ && result.tokens.size() + 1 < max_generated_tokens &&
+            pos < config.max_seq_len) {
+            backend_->RunDecode();
+            ++unread.count;
+        }
         auto token = backend_->ReadToken();
-        --unread;
+        --unread.count;
         if (temperature != 0.0f) {
             backend_->Download(
                 host_logits.data(),
@@ -306,15 +322,14 @@ auto Model::Generate(
                 " tokens; use a larger --context-length"
             );
         }
-        if (temperature != 0.0f) {
-            backend_->SetInputs(std::span(&token, 1), pos);
+        if (!launch_ahead_) {
+            if (temperature != 0.0f) {
+                backend_->SetInputs(std::span(&token, 1), pos);
+            }
+            backend_->RunDecode();
+            ++unread.count;
         }
-        backend_->RunDecode();
-        ++unread;
         ++pos;
-    }
-    for (; unread > 0; --unread) {
-        backend_->ReadToken();
     }
     const auto decode_end = std::chrono::steady_clock::now();
     if (profiler_) {
