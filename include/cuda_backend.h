@@ -63,6 +63,7 @@ private:
     using Handle = std::unique_ptr<void, void (*)(void*)>;
 
     void Selected();
+    std::bfloat16_t* Rounded(int rows, int columns);
 
     Buffer inputs_;
     Buffer selection_;
@@ -76,6 +77,8 @@ private:
     Buffer staged_inputs_;
     Handle inputs_copied_;
     Handle decode_graph_;
+    Buffer rounded_;
+    bool tensor_cores_ = false;
 };
 
 #endif

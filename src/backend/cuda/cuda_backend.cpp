@@ -25,6 +25,7 @@ CudaBackend::CudaBackend()
     : inputs_copied_(nullptr, destroy_event_cuda), decode_graph_(nullptr, destroy_graph_cuda) {
     set_cuda_device(0);
     load_kernels_cuda();
+    tensor_cores_ = bf16_matmul_cuda();
     inputs_ = Allocate(kInputsSize);
     selection_ = Allocate(sizeof(Selection));
     staged_inputs_ = Buffer(allocate_pinned_cuda(kInputsSize), kInputsSize, free_pinned_cuda);
@@ -116,6 +117,10 @@ auto CudaBackend::MatmulAdd(
     float* x, float* scratch, const float* in, const std::bfloat16_t* weight,
     int n, int m, int batch_size
 ) -> void {
+    if (batch_size > 1 && tensor_cores_) {
+        matmul_add_bf16_gpu(x, Rounded(batch_size, m), in, weight, n, m, batch_size);
+        return;
+    }
     matmul_add_gpu(x, scratch, in, weight, n, m, batch_size);
 }
 
@@ -124,6 +129,12 @@ auto CudaBackend::ProjectQkv(
     const std::bfloat16_t* wq, const std::bfloat16_t* wk, const std::bfloat16_t* wv,
     int q_dim, int kv_dim, int m, int batch_size
 ) -> void {
+    if (batch_size > 1 && tensor_cores_) {
+        project_qkv_bf16_gpu(
+            q, k, v, Rounded(batch_size, m), x, wq, wk, wv, q_dim, kv_dim, m, batch_size
+        );
+        return;
+    }
     project_qkv_gpu(q, k, v, x, wq, wk, wv, q_dim, kv_dim, m, batch_size);
 }
 
@@ -158,7 +169,23 @@ auto CudaBackend::FeedForward(
     const std::bfloat16_t* w1, const std::bfloat16_t* w2, const std::bfloat16_t* w3,
     int hidden_dim, int dim, int batch_size
 ) -> void {
+    if (batch_size > 1 && tensor_cores_) {
+        ffn_add_bf16_gpu(
+            x, Rounded(batch_size, std::max(dim, hidden_dim)), lin1, lin2, in, w1, w2, w3,
+            hidden_dim, dim, batch_size
+        );
+        return;
+    }
     ffn_add_gpu(x, scratch, lin1, lin2, in, w1, w2, w3, hidden_dim, dim, batch_size);
+}
+
+auto CudaBackend::Rounded(int rows, int columns) -> std::bfloat16_t* {
+    const auto size = static_cast<std::size_t>(rows) * columns * sizeof(std::bfloat16_t);
+    if (rounded_.Size() < size) {
+        synchronize_cuda();
+        rounded_ = Allocate(size);
+    }
+    return rounded_.Get<std::bfloat16_t>();
 }
 
 auto CudaBackend::SelectToken(const float* logits, int count) -> void {

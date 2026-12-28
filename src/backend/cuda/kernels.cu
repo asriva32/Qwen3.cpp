@@ -5,6 +5,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 
 #include "cuda_kernels.h"
 
@@ -255,6 +256,236 @@ void launch_matmul_tiled(
     matmul_tiled<kTokensPerThread, kOutputsPerThread><<<grid, block>>>(
         x, weights, out, n, m, batch_size
     );
+}
+
+constexpr int kMmaThreads = 128;
+constexpr int kMmaSize = 16;
+constexpr int kMaxTargets = 3;
+
+struct MatmulTargets {
+    const __nv_bfloat16 *weights[kMaxTargets];
+    float *out[kMaxTargets];
+    int n[kMaxTargets];
+    int tiles[kMaxTargets];
+};
+
+__device__ inline uint4 load_eight(
+    const __nv_bfloat16 *rows, int row, int rows_count, int column, int m, bool vector
+) {
+    uint4 values = make_uint4(0, 0, 0, 0);
+    if (row >= rows_count || column >= m) {
+        return values;
+    }
+    const auto *source = rows + static_cast<size_t>(row) * m + column;
+    if (vector) {
+        return *reinterpret_cast<const uint4*>(source);
+    }
+    auto *bits = reinterpret_cast<unsigned short*>(&values);
+    const auto *source_bits = reinterpret_cast<const unsigned short*>(source);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        bits[i] = column + i < m ? source_bits[i] : 0;
+    }
+    return values;
+}
+
+__device__ inline bool aligned_rows(const void *rows, int m) {
+    return m % 8 == 0 && reinterpret_cast<uintptr_t>(rows) % sizeof(uint4) == 0;
+}
+
+template <int kWarpTokens, int kWarpOutputs, int kStep>
+__global__ void __launch_bounds__(kMmaThreads) matmul_bf16_mma(
+    MatmulTargets targets,
+    const __nv_bfloat16 *x,
+    int m,
+    int batch_size,
+    bool accumulate
+) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    constexpr int kTokenTile = 2 * kWarpTokens * kMmaSize;
+    constexpr int kOutputTile = 2 * kWarpOutputs * kMmaSize;
+    constexpr int kStride = kStep + 8;
+    constexpr int kOutStride = kOutputTile + 4;
+    constexpr int kChunks = kStep / 8;
+    constexpr int kTokenLoads = kTokenTile * kChunks / kMmaThreads;
+    constexpr int kWeightLoads = kOutputTile * kChunks / kMmaThreads;
+    constexpr int kTileBytes = (kTokenTile + kOutputTile) * kStride * sizeof(__nv_bfloat16);
+    constexpr int kOutBytes = kTokenTile * kOutStride * sizeof(float);
+    __shared__ __align__(128) unsigned char shared[kTileBytes > kOutBytes ? kTileBytes : kOutBytes];
+    auto *x_tile = reinterpret_cast<__nv_bfloat16*>(shared);
+    auto *weight_tile = x_tile + kTokenTile * kStride;
+    auto *out_tile = reinterpret_cast<float*>(shared);
+
+    int target = 0;
+    int tile = blockIdx.x;
+    if (tile >= targets.tiles[0]) {
+        tile -= targets.tiles[0];
+        target = tile >= targets.tiles[1] ? 2 : 1;
+        tile -= target == 2 ? targets.tiles[1] : 0;
+    }
+    const __nv_bfloat16 *weights = target == 0 ? targets.weights[0]
+        : target == 1 ? targets.weights[1] : targets.weights[2];
+    float *out = target == 0 ? targets.out[0] : target == 1 ? targets.out[1] : targets.out[2];
+    const int n = target == 0 ? targets.n[0] : target == 1 ? targets.n[1] : targets.n[2];
+    const int first_output = tile * kOutputTile;
+    const int first_token = blockIdx.y * kTokenTile;
+    const bool x_vector = aligned_rows(x, m);
+    const bool weight_vector = aligned_rows(weights, m);
+
+    const int warp = threadIdx.x / warpSize;
+    const int warp_token = (warp / 2) * kWarpTokens * kMmaSize;
+    const int warp_output = (warp % 2) * kWarpOutputs * kMmaSize;
+
+    wmma::fragment<wmma::accumulator, kMmaSize, kMmaSize, kMmaSize, float> sums[kWarpTokens][kWarpOutputs];
+#pragma unroll
+    for (int b = 0; b < kWarpTokens; ++b) {
+#pragma unroll
+        for (int o = 0; o < kWarpOutputs; ++o) {
+            wmma::fill_fragment(sums[b][o], 0.0f);
+        }
+    }
+
+    uint4 staged_x[kTokenLoads];
+    uint4 staged_weights[kWeightLoads];
+    const auto load = [&](int base) {
+#pragma unroll
+        for (int i = 0; i < kTokenLoads; ++i) {
+            const int chunk = threadIdx.x + i * kMmaThreads;
+            staged_x[i] = load_eight(
+                x, first_token + chunk / kChunks, batch_size, base + (chunk % kChunks) * 8, m, x_vector
+            );
+        }
+#pragma unroll
+        for (int i = 0; i < kWeightLoads; ++i) {
+            const int chunk = threadIdx.x + i * kMmaThreads;
+            staged_weights[i] = load_eight(
+                weights, first_output + chunk / kChunks, n, base + (chunk % kChunks) * 8, m,
+                weight_vector
+            );
+        }
+    };
+
+    load(0);
+    for (int base = 0; base < m; base += kStep) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < kTokenLoads; ++i) {
+            const int chunk = threadIdx.x + i * kMmaThreads;
+            *reinterpret_cast<uint4*>(x_tile + (chunk / kChunks) * kStride + (chunk % kChunks) * 8) =
+                staged_x[i];
+        }
+#pragma unroll
+        for (int i = 0; i < kWeightLoads; ++i) {
+            const int chunk = threadIdx.x + i * kMmaThreads;
+            *reinterpret_cast<uint4*>(weight_tile + (chunk / kChunks) * kStride + (chunk % kChunks) * 8) =
+                staged_weights[i];
+        }
+        __syncthreads();
+        if (base + kStep < m) {
+            load(base + kStep);
+        }
+#pragma unroll
+        for (int k = 0; k < kStep; k += kMmaSize) {
+            wmma::fragment<wmma::matrix_a, kMmaSize, kMmaSize, kMmaSize, __nv_bfloat16, wmma::row_major>
+                x_values[kWarpTokens];
+            wmma::fragment<wmma::matrix_b, kMmaSize, kMmaSize, kMmaSize, __nv_bfloat16, wmma::col_major>
+                weight_values[kWarpOutputs];
+#pragma unroll
+            for (int b = 0; b < kWarpTokens; ++b) {
+                wmma::load_matrix_sync(
+                    x_values[b], x_tile + (warp_token + b * kMmaSize) * kStride + k, kStride
+                );
+            }
+#pragma unroll
+            for (int o = 0; o < kWarpOutputs; ++o) {
+                wmma::load_matrix_sync(
+                    weight_values[o], weight_tile + (warp_output + o * kMmaSize) * kStride + k, kStride
+                );
+            }
+#pragma unroll
+            for (int b = 0; b < kWarpTokens; ++b) {
+#pragma unroll
+                for (int o = 0; o < kWarpOutputs; ++o) {
+                    wmma::mma_sync(sums[b][o], x_values[b], weight_values[o], sums[b][o]);
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+#pragma unroll
+    for (int b = 0; b < kWarpTokens; ++b) {
+#pragma unroll
+        for (int o = 0; o < kWarpOutputs; ++o) {
+            wmma::store_matrix_sync(
+                out_tile + (warp_token + b * kMmaSize) * kOutStride + warp_output + o * kMmaSize,
+                sums[b][o], kOutStride, wmma::mem_row_major
+            );
+        }
+    }
+    __syncthreads();
+    for (int element = threadIdx.x; element < kTokenTile * kOutputTile; element += kMmaThreads) {
+        const int row = element / kOutputTile;
+        const int column = element % kOutputTile;
+        const int token = first_token + row;
+        const int output = first_output + column;
+        if (token < batch_size && output < n) {
+            const float sum = out_tile[row * kOutStride + column];
+            auto &destination = out[static_cast<size_t>(token) * n + output];
+            destination = accumulate ? destination + sum : sum;
+        }
+    }
+#endif
+}
+
+template <int kWarpTokens, int kWarpOutputs, int kStep>
+void launch_matmul_bf16(
+    MatmulTargets targets, int count, const __nv_bfloat16 *x, int m, int batch_size, bool accumulate
+) {
+    constexpr int kTokenTile = 2 * kWarpTokens * kMmaSize;
+    constexpr int kOutputTile = 2 * kWarpOutputs * kMmaSize;
+    int tiles = 0;
+    for (int i = 0; i < kMaxTargets; ++i) {
+        targets.tiles[i] = i < count ? (targets.n[i] + kOutputTile - 1) / kOutputTile : 0;
+        tiles += targets.tiles[i];
+    }
+    const dim3 grid(tiles, (batch_size + kTokenTile - 1) / kTokenTile);
+    matmul_bf16_mma<kWarpTokens, kWarpOutputs, kStep><<<grid, kMmaThreads>>>(
+        targets, x, m, batch_size, accumulate
+    );
+}
+
+void matmul_bf16_targets(
+    MatmulTargets targets, int count, const std::bfloat16_t *x, int m, int batch_size,
+    bool accumulate
+) {
+    const auto *bf16_x = reinterpret_cast<const __nv_bfloat16*>(x);
+    if (batch_size <= 32) {
+        launch_matmul_bf16<1, 1, 64>(targets, count, bf16_x, m, batch_size, accumulate);
+    } else {
+        launch_matmul_bf16<2, 2, 32>(targets, count, bf16_x, m, batch_size, accumulate);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void round_bf16_kernel(__nv_bfloat16 *out, const float *x, size_t count) {
+    const auto index =
+        static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        out[index] = to_bfloat(x[index]);
+    }
+}
+
+__global__ void silu_multiply_round_kernel(
+    __nv_bfloat16 *out, const float *first, const float *second, size_t count
+) {
+    const auto index =
+        static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        const float value = first[index];
+        out[index] = to_bfloat(value / (1.0f + expf(-value)) * second[index]);
+    }
 }
 
 __global__ void matvec_warp(
@@ -1224,6 +1455,117 @@ void ffn_add_gpu(
     matmul_add_gpu(out, scratch, lin1, w2, dim, hidden_dim, 1);
 }
 
+bool bf16_matmul_cuda() {
+    static const bool available = [] {
+        int device = 0;
+        int major = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+        cudaFuncAttributes attributes{};
+        CUDA_CHECK(cudaFuncGetAttributes(&attributes, matmul_bf16_mma<2, 2, 32>));
+        return major >= 8 && attributes.ptxVersion >= 80;
+    }();
+    return available;
+}
+
+void round_bf16_gpu(std::bfloat16_t *out, const float *x, size_t count) {
+    if (count == 0) {
+        return;
+    }
+    constexpr int threads = 256;
+    const auto blocks = static_cast<unsigned int>((count + threads - 1) / threads);
+    round_bf16_kernel<<<blocks, threads>>>(reinterpret_cast<__nv_bfloat16*>(out), x, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void matmul_bf16_gpu(
+    float *out,
+    const std::bfloat16_t *x,
+    const std::bfloat16_t *weights,
+    int n,
+    int m,
+    int batch_size,
+    bool accumulate
+) {
+    MatmulTargets targets{};
+    targets.weights[0] = reinterpret_cast<const __nv_bfloat16*>(weights);
+    targets.out[0] = out;
+    targets.n[0] = n;
+    matmul_bf16_targets(targets, 1, x, m, batch_size, accumulate);
+}
+
+void project_qkv_bf16_gpu(
+    float *q,
+    float *k,
+    float *v,
+    std::bfloat16_t *rounded,
+    const float *x,
+    const std::bfloat16_t *wq,
+    const std::bfloat16_t *wk,
+    const std::bfloat16_t *wv,
+    int q_dim,
+    int kv_dim,
+    int m,
+    int batch_size
+) {
+    round_bf16_gpu(rounded, x, static_cast<size_t>(batch_size) * m);
+    MatmulTargets targets{};
+    const std::bfloat16_t *weights[] = {wq, wk, wv};
+    float *outs[] = {q, k, v};
+    const int dims[] = {q_dim, kv_dim, kv_dim};
+    for (int i = 0; i < 3; ++i) {
+        targets.weights[i] = reinterpret_cast<const __nv_bfloat16*>(weights[i]);
+        targets.out[i] = outs[i];
+        targets.n[i] = dims[i];
+    }
+    matmul_bf16_targets(targets, 3, rounded, m, batch_size, false);
+}
+
+void matmul_add_bf16_gpu(
+    float *out,
+    std::bfloat16_t *rounded,
+    const float *x,
+    const std::bfloat16_t *weights,
+    int n,
+    int m,
+    int batch_size
+) {
+    round_bf16_gpu(rounded, x, static_cast<size_t>(batch_size) * m);
+    matmul_bf16_gpu(out, rounded, weights, n, m, batch_size, true);
+}
+
+void ffn_add_bf16_gpu(
+    float *out,
+    std::bfloat16_t *rounded,
+    float *lin1,
+    float *lin2,
+    const float *x,
+    const std::bfloat16_t *w1,
+    const std::bfloat16_t *w2,
+    const std::bfloat16_t *w3,
+    int hidden_dim,
+    int dim,
+    int batch_size
+) {
+    round_bf16_gpu(rounded, x, static_cast<size_t>(batch_size) * dim);
+    MatmulTargets targets{};
+    targets.weights[0] = reinterpret_cast<const __nv_bfloat16*>(w1);
+    targets.weights[1] = reinterpret_cast<const __nv_bfloat16*>(w3);
+    targets.out[0] = lin1;
+    targets.out[1] = lin2;
+    targets.n[0] = hidden_dim;
+    targets.n[1] = hidden_dim;
+    matmul_bf16_targets(targets, 2, rounded, dim, batch_size, false);
+    constexpr int threads = 256;
+    const auto count = static_cast<size_t>(batch_size) * hidden_dim;
+    const auto blocks = static_cast<unsigned int>((count + threads - 1) / threads);
+    silu_multiply_round_kernel<<<blocks, threads>>>(
+        reinterpret_cast<__nv_bfloat16*>(rounded), lin1, lin2, count
+    );
+    CUDA_CHECK(cudaGetLastError());
+    matmul_bf16_gpu(out, rounded, w2, dim, hidden_dim, batch_size, true);
+}
+
 void add_gpu(float *destination, const float *source, size_t count) {
     if (count == 0) {
         return;
@@ -1306,6 +1648,10 @@ extern "C" void load_kernels_cuda() {
     load_kernels(
         matmul_tiled<2, 2>,
         matmul_tiled<4, 4>,
+        matmul_bf16_mma<1, 1, 64>,
+        matmul_bf16_mma<2, 2, 32>,
+        round_bf16_kernel,
+        silu_multiply_round_kernel,
         matvec_warp,
         project_qkv_warp,
         matvec_add_warp,
