@@ -166,17 +166,13 @@ auto ProfilingBackend::Attention(
 }
 
 auto ProfilingBackend::FeedForward(
-    float* out, float* lin1, float* lin2, const float* x,
+    float* x, float* scratch, float* lin1, float* lin2, const float* in,
     const std::bfloat16_t* w1, const std::bfloat16_t* w2, const std::bfloat16_t* w3,
     int hidden_dim, int dim, int batch_size
 ) -> void {
     Time("feed_forward", [&] {
-        inner_->FeedForward(out, lin1, lin2, x, w1, w2, w3, hidden_dim, dim, batch_size);
+        inner_->FeedForward(x, scratch, lin1, lin2, in, w1, w2, w3, hidden_dim, dim, batch_size);
     });
-}
-
-auto ProfilingBackend::Add(float* destination, const float* source, std::size_t count) -> void {
-    Time("add", [&] { inner_->Add(destination, source, count); });
 }
 
 auto ProfilingBackend::SelectToken(const float* logits, int count) -> void {

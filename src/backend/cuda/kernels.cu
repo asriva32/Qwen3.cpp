@@ -314,6 +314,38 @@ __global__ void matvec_add_warp(
     }
 }
 
+__global__ void swiglu_warp(
+    const float *x,
+    const __nv_bfloat16 *w1,
+    const __nv_bfloat16 *w3,
+    float *out,
+    int n,
+    int m
+) {
+    const int warp_in_block = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+    const int output = blockIdx.x * (blockDim.x / warpSize) + warp_in_block;
+    if (output >= n) {
+        return;
+    }
+    const auto *gate_row = w1 + static_cast<size_t>(output) * m;
+    const auto *up_row = w3 + static_cast<size_t>(output) * m;
+    float gate = 0.0f;
+    float up = 0.0f;
+    for (int column = lane; column < m; column += warpSize) {
+        const float value = x[column];
+        gate += value * to_float(gate_row[column]);
+        up += value * to_float(up_row[column]);
+    }
+    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+        gate += __shfl_down_sync(0xffffffff, gate, offset);
+        up += __shfl_down_sync(0xffffffff, up, offset);
+    }
+    if (lane == 0) {
+        out[output] = gate / (1.0f + expf(-gate)) * up;
+    }
+}
+
 __global__ void project_qkv_warp(
     const float *x,
     const __nv_bfloat16 *wq,
@@ -1080,6 +1112,35 @@ void matmul_add_gpu(
     CUDA_CHECK(cudaGetLastError());
 }
 
+void ffn_add_gpu(
+    float *out,
+    float *scratch,
+    float *lin1,
+    float *lin2,
+    const float *x,
+    const std::bfloat16_t *w1,
+    const std::bfloat16_t *w2,
+    const std::bfloat16_t *w3,
+    int hidden_dim,
+    int dim,
+    int batch_size
+) {
+    if (batch_size != 1) {
+        ffn_gpu(scratch, lin1, lin2, x, w1, w2, w3, hidden_dim, dim, batch_size);
+        add_gpu(out, scratch, static_cast<size_t>(batch_size) * dim);
+        return;
+    }
+    constexpr int threads = 256;
+    constexpr int outputs_per_block = threads / 32;
+    const int blocks = (hidden_dim + outputs_per_block - 1) / outputs_per_block;
+    swiglu_warp<<<blocks, threads>>>(
+        x, reinterpret_cast<const __nv_bfloat16*>(w1), reinterpret_cast<const __nv_bfloat16*>(w3),
+        lin1, hidden_dim, dim
+    );
+    CUDA_CHECK(cudaGetLastError());
+    matmul_add_gpu(out, scratch, lin1, w2, dim, hidden_dim, 1);
+}
+
 void add_gpu(float *destination, const float *source, size_t count) {
     if (count == 0) {
         return;
@@ -1165,6 +1226,7 @@ extern "C" void load_kernels_cuda() {
         matvec_warp,
         project_qkv_warp,
         matvec_add_warp,
+        swiglu_warp,
         rmsnorm,
         qk_norm_rope_cache_kernel,
         attention_scores_kernel,

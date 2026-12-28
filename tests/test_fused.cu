@@ -136,6 +136,32 @@ void CheckMatmulAdd(int n, int m, int batch_size) {
     ++cases;
 }
 
+void CheckFeedForward(int hidden_dim, int dim, int batch_size) {
+    const auto rows = static_cast<size_t>(batch_size);
+    const auto residual = Floats(rows * dim, 8, 2.0f);
+    const DeviceBuffer<float> x(Floats(rows * dim, 9));
+    const Weights w1(static_cast<size_t>(hidden_dim) * dim, 10);
+    const Weights w2(static_cast<size_t>(dim) * hidden_dim, 11);
+    const Weights w3(static_cast<size_t>(hidden_dim) * dim, 12);
+    const DeviceBuffer<float> out(residual), scratch(rows * dim);
+    const DeviceBuffer<float> lin1(rows * hidden_dim), lin2(rows * hidden_dim);
+    const DeviceBuffer<float> expected(residual), projected(rows * dim);
+    const DeviceBuffer<float> expected_lin1(rows * hidden_dim), expected_lin2(rows * hidden_dim);
+    ffn_gpu(
+        projected.get(), expected_lin1.get(), expected_lin2.get(), x.get(), w1.get(), w2.get(),
+        w3.get(), hidden_dim, dim, batch_size
+    );
+    add_gpu(expected.get(), projected.get(), rows * dim);
+    ffn_add_gpu(
+        out.get(), scratch.get(), lin1.get(), lin2.get(), x.get(), w1.get(), w2.get(), w3.get(),
+        hidden_dim, dim, batch_size
+    );
+    const auto name = std::format("feed_forward {}x{} batch {}", hidden_dim, dim, batch_size);
+    ExpectSame(name + " hidden", lin1, expected_lin1);
+    ExpectSame(name, out, expected);
+    ++cases;
+}
+
 }  // namespace
 
 int main() {
@@ -156,6 +182,10 @@ int main() {
             CheckMatmulAdd(2560, 4096, batch_size);
             CheckMatmulAdd(1024, 3072, batch_size);
             CheckMatmulAdd(97, 40, batch_size);
+            CheckFeedForward(3072, 1024, batch_size);
+            CheckFeedForward(9728, 2560, batch_size);
+            CheckFeedForward(100, 40, batch_size);
+            CheckFeedForward(13, 97, batch_size);
         }
         std::cout << cases << " fused cases match the separate kernels exactly\n";
     } catch (const std::exception& error) {

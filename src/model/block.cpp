@@ -43,7 +43,6 @@ auto Block::Forward(
     auto* cache_v = v_.Get<std::bfloat16_t>();
     const auto q_dim = config->n_heads * config->head_dim;
     const auto kv_dim = config->n_kv_heads * config->head_dim;
-    const auto residual_count = num_tokens * static_cast<size_t>(config->dim);
 
     backend_->RmsNorm(
         norm_buffer, x, attn_norm_.Get<std::bfloat16_t>(),
@@ -74,9 +73,8 @@ auto Block::Forward(
         config->norm_eps, config->dim, batch_size
     );
     backend_->FeedForward(
-        projected, state.lin1.Get<float>(), state.lin2.Get<float>(), norm_buffer,
+        x, projected, state.lin1.Get<float>(), state.lin2.Get<float>(), norm_buffer,
         w1_.Get<std::bfloat16_t>(), w2_.Get<std::bfloat16_t>(), w3_.Get<std::bfloat16_t>(),
         config->hidden_dim, config->dim, batch_size
     );
-    backend_->Add(x, projected, residual_count);
 }

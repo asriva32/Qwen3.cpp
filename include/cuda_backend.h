@@ -51,11 +51,10 @@ public:
         int max_seq_len, int batch_size
     ) override;
     void FeedForward(
-        float* out, float* lin1, float* lin2, const float* x,
+        float* x, float* scratch, float* lin1, float* lin2, const float* in,
         const std::bfloat16_t* w1, const std::bfloat16_t* w2, const std::bfloat16_t* w3,
         int hidden_dim, int dim, int batch_size
     ) override;
-    void Add(float* destination, const float* source, std::size_t count) override;
     void SelectToken(const float* logits, int count) override;
     std::int32_t ReadToken() override;
     const float* SelectedLogits() override;

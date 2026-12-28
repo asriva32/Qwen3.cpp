@@ -328,34 +328,24 @@ void TestAttention(Backends& backends, int batch_size, int pos) {
 void TestFeedForward(Backends& backends, int batch_size) {
     const size_t count = static_cast<size_t>(batch_size) * kDim;
     const size_t hidden_count = static_cast<size_t>(batch_size) * kHiddenDim;
-    const auto x = backends.Upload(RandomFloats(count, -1.0f, 1.0f));
+    const auto in = backends.Upload(RandomFloats(count, -1.0f, 1.0f));
     const auto w1 = backends.Upload(RandomBfloats(static_cast<size_t>(kHiddenDim) * kDim, -0.1f, 0.1f));
     const auto w2 = backends.Upload(RandomBfloats(static_cast<size_t>(kDim) * kHiddenDim, -0.1f, 0.1f));
     const auto w3 = backends.Upload(RandomBfloats(static_cast<size_t>(kHiddenDim) * kDim, -0.1f, 0.1f));
     const auto lin1 = backends.Allocate(hidden_count * sizeof(float));
     const auto lin2 = backends.Allocate(hidden_count * sizeof(float));
-    const auto out = backends.Allocate(count * sizeof(float));
+    const auto x = backends.Upload(RandomFloats(count, -2.0f, 2.0f));
+    const auto scratch = backends.Allocate(count * sizeof(float));
     RunOnBoth(backends, [&](Backend& backend, auto on) {
         backend.FeedForward(
-            on(out).template Get<float>(), on(lin1).template Get<float>(),
-            on(lin2).template Get<float>(), on(x).template Get<float>(),
-            on(w1).template Get<std::bfloat16_t>(), on(w2).template Get<std::bfloat16_t>(),
-            on(w3).template Get<std::bfloat16_t>(), kHiddenDim, kDim, batch_size
+            on(x).template Get<float>(), on(scratch).template Get<float>(),
+            on(lin1).template Get<float>(), on(lin2).template Get<float>(),
+            on(in).template Get<float>(), on(w1).template Get<std::bfloat16_t>(),
+            on(w2).template Get<std::bfloat16_t>(), on(w3).template Get<std::bfloat16_t>(),
+            kHiddenDim, kDim, batch_size
         );
     });
-    CompareFloats(backends, "feed_forward", batch_size, out, count, kFeedForward);
-}
-
-void TestAdd(Backends& backends, int batch_size) {
-    const size_t count = static_cast<size_t>(batch_size) * kDim;
-    const auto destination = backends.Upload(RandomFloats(count, -2.0f, 2.0f));
-    const auto source = backends.Upload(RandomFloats(count, -2.0f, 2.0f));
-    RunOnBoth(backends, [&](Backend& backend, auto on) {
-        backend.Add(
-            on(destination).template Get<float>(), on(source).template Get<float>(), count
-        );
-    });
-    CompareFloats(backends, "add", batch_size, destination, count, kExact);
+    CompareFloats(backends, "feed_forward", batch_size, x, count, kFeedForward);
 }
 
 void TestSelectToken(Backends& backends, int count, bool tie) {
@@ -454,11 +444,15 @@ void TestDecodeGraph(Backends& backends) {
     } catch (const std::logic_error&) {
         rejected = true;
     }
-    const std::vector<float> ones(kDim, 1.0f);
     const auto destination = backends.Upload(std::vector<float>(kDim, 0.0f));
-    const auto source = backends.Upload(ones);
+    const auto scratch = backends.Allocate(kDim * sizeof(float));
+    const auto one = backends.Upload(std::vector<float>{1.0f});
+    const auto weight = backends.Upload(std::vector<std::bfloat16_t>(kDim, 1.0bf16));
     cuda.PrepareDecode([&] {
-        cuda.Add(destination.cuda.Get<float>(), source.cuda.Get<float>(), kDim);
+        cuda.MatmulAdd(
+            destination.cuda.Get<float>(), scratch.cuda.Get<float>(), one.cuda.Get<float>(),
+            weight.cuda.Get<std::bfloat16_t>(), kDim, 1, 1
+        );
     });
     std::vector<float> after_prepare(kDim);
     cuda.Synchronize();
@@ -495,7 +489,6 @@ void RunAll() {
             TestAttention(backends, batch_size, pos);
         }
         TestFeedForward(backends, batch_size);
-        TestAdd(backends, batch_size);
     }
     TestSelectToken(backends, 151936, false);
     TestSelectToken(backends, 151936, true);

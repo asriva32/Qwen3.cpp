@@ -42,7 +42,6 @@ void AddForwards(
     counts["qk_norm_rope_cache"] += forwards * layers;
     counts["attention"] += forwards * layers;
     counts["feed_forward"] += forwards * layers;
-    counts["add"] += forwards * layers;
 }
 
 Counts Actual(const ProfilingBackend& profiler, ProfilePhase phase) {

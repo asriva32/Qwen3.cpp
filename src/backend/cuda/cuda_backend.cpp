@@ -154,15 +154,11 @@ auto CudaBackend::Attention(
 }
 
 auto CudaBackend::FeedForward(
-    float* out, float* lin1, float* lin2, const float* x,
+    float* x, float* scratch, float* lin1, float* lin2, const float* in,
     const std::bfloat16_t* w1, const std::bfloat16_t* w2, const std::bfloat16_t* w3,
     int hidden_dim, int dim, int batch_size
 ) -> void {
-    ffn_gpu(out, lin1, lin2, x, w1, w2, w3, hidden_dim, dim, batch_size);
-}
-
-auto CudaBackend::Add(float* destination, const float* source, std::size_t count) -> void {
-    add_gpu(destination, source, count);
+    ffn_add_gpu(x, scratch, lin1, lin2, in, w1, w2, w3, hidden_dim, dim, batch_size);
 }
 
 auto CudaBackend::SelectToken(const float* logits, int count) -> void {
