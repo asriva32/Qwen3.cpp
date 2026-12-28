@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -11,6 +12,7 @@
 
 #if QWEN3_HAS_CUDA
 int CudaDeviceCount();
+bool CudaTensorCores();
 #endif
 
 namespace {
@@ -32,8 +34,15 @@ bool Compare(const std::string& name, const std::vector<float>& expected,
     return close;
 }
 
-bool CheckDecodeMatchesPrefill(const std::string& path, Device device) {
+std::string Name(Device device) { return device == Device::CPU ? "CPU" : "GPU"; }
+
+// With tensor cores a GPU prompt rounds matmul inputs to BF16 and decode does not,
+// so decode is checked against the CPU's f32 prompt.
+bool CheckDecodeMatchesPrefill(const std::string& path, Device device, Device prompt_device) {
     Model model(path, kContextLength, device);
+    std::optional<Model> separate;
+    Model& prompter =
+        prompt_device == device ? model : separate.emplace(path, kContextLength, prompt_device);
     const std::vector<int> steps{1, 2, 7, 127, 128, 129, 200};
     const std::int32_t first = 11;
 
@@ -51,17 +60,21 @@ bool CheckDecodeMatchesPrefill(const std::string& path, Device device) {
         std::vector<std::int32_t> prompt{first};
         prompt.insert(prompt.end(), generated.begin(), generated.begin() + k);
         std::vector<float> prefill_logits;
-        model.Generate(prompt, 1, /*stop_on_eos=*/false, /*temperature=*/0.0f, /*seed=*/1,
-                       [&](std::int32_t) { prefill_logits = model.CopyLogits(); });
-        passed &= Compare("step " + std::to_string(k) + " vs prompt of " +
-                              std::to_string(prompt.size()),
+        prompter.Generate(prompt, 1, /*stop_on_eos=*/false, /*temperature=*/0.0f, /*seed=*/1,
+                          [&](std::int32_t) { prefill_logits = prompter.CopyLogits(); });
+        passed &= Compare("step " + std::to_string(k) + " vs " + Name(prompt_device) +
+                              " prompt of " + std::to_string(prompt.size()),
                           decode_logits[k], prefill_logits);
     }
     return passed;
 }
 
-bool CheckSampledDecodeMatchesPrefill(const std::string& path, Device device) {
+bool CheckSampledDecodeMatchesPrefill(const std::string& path, Device device,
+                                      Device prompt_device) {
     Model model(path, kContextLength, device);
+    std::optional<Model> separate;
+    Model& prompter =
+        prompt_device == device ? model : separate.emplace(path, kContextLength, prompt_device);
     const std::vector<int> steps{1, 2, 7, 40};
     const std::int32_t first = 11;
 
@@ -79,10 +92,10 @@ bool CheckSampledDecodeMatchesPrefill(const std::string& path, Device device) {
         std::vector<std::int32_t> prompt{first};
         prompt.insert(prompt.end(), sampled.begin(), sampled.begin() + k);
         std::vector<float> prefill_logits;
-        model.Generate(prompt, 1, /*stop_on_eos=*/false, /*temperature=*/0.0f, /*seed=*/1,
-                       [&](std::int32_t) { prefill_logits = model.CopyLogits(); });
-        passed &= Compare("sampled step " + std::to_string(k) + " vs prompt of " +
-                              std::to_string(prompt.size()),
+        prompter.Generate(prompt, 1, /*stop_on_eos=*/false, /*temperature=*/0.0f, /*seed=*/1,
+                          [&](std::int32_t) { prefill_logits = prompter.CopyLogits(); });
+        passed &= Compare("sampled step " + std::to_string(k) + " vs " + Name(prompt_device) +
+                              " prompt of " + std::to_string(prompt.size()),
                           decode_logits[k], prefill_logits);
     }
     return passed;
@@ -101,6 +114,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("Unknown mode: " + mode);
         }
         Device device = Device::CPU;
+        Device prompt_device = Device::CPU;
         if (mode == "cuda") {
             std::string reason;
 #if QWEN3_HAS_CUDA
@@ -115,9 +129,14 @@ int main(int argc, char** argv) {
                 return required ? 1 : kSkipped;
             }
             device = Device::GPU;
+            prompt_device = Device::GPU;
+#if QWEN3_HAS_CUDA
+            if (CudaTensorCores()) prompt_device = Device::CPU;
+#endif
         }
-        const bool greedy = CheckDecodeMatchesPrefill(argv[2], device);
-        const bool passed = CheckSampledDecodeMatchesPrefill(argv[2], device) && greedy;
+        const bool greedy = CheckDecodeMatchesPrefill(argv[2], device, prompt_device);
+        const bool passed =
+            CheckSampledDecodeMatchesPrefill(argv[2], device, prompt_device) && greedy;
         std::cout << (passed ? "PASSED " : "FAILED ") << mode << " decode\n";
         return passed ? 0 : 1;
     } catch (const std::exception& error) {

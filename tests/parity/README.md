@@ -7,7 +7,8 @@ Python or downloads are needed.
 | --- | --- |
 | `tiny.qwen3model` | Random 2-layer Qwen3 (width 40, 97 tokens), written by `convert.py` |
 | `reference_logits.txt` | Hugging Face Transformers logits for prompts of 1, 128 and 129 tokens, prefill plus 5 decode steps |
-| `generate_fixture.py` | Regenerates both |
+| `reference_logits_bf16.txt` | The same with matmul inputs of multi-token prompt chunks rounded to BF16, for GPUs with tensor cores, plus a 17-token prompt |
+| `generate_fixture.py` | Regenerates all three |
 
 ## Reference and tolerance
 
@@ -23,6 +24,29 @@ on both devices. Measured maximum logit error:
 | `prompt_129` | 2.86e-06 | 1.61e-06 |
 
 CPU with GCC 15.2 here; CUDA on Arnav's WSL2 GPU machine.
+
+## BF16 prompt reference
+
+On GPUs of compute capability 8.0 or newer, the CUDA backend rounds the inputs
+of every matmul except the output layer to BF16 for prompt chunks of two or more
+tokens. Decode steps and one-token chunks stay f32. There the test reads
+`reference_logits_bf16.txt`, whose hooks round the same rows, at 5e-4 per
+logit. `prompt_1` runs entirely in f32 there and stays at 1e-4, as does the
+f32 file.
+
+The f32 file's prompts are unchanged. The BF16 cases use their own prompts,
+chosen so that noise of twice the f32 epsilon on every matmul output moves no
+logit by more than 2.5e-4 in 32 trials: a value near a BF16 rounding midpoint
+can round the other way on the GPU, and on many random prompts that alone moves
+a logit by 0.005 to 0.02. `prompt_17` leaves a partial tile in the
+kernel used for chunks of up to 32 tokens. With 128 fresh trials the chosen
+prompts move at most 3.9e-4 (`prompt_128`), 2.0e-4 (`prompt_129`) and 2.2e-4
+(`prompt_17`). Ignoring the rounding errs by 0.011 to 0.014, and a float64
+reference with the same rounding differs by 3e-6 on `prompt_128` and `prompt_129`.
+
+`qwen3_decode_cuda` compares decode with a prompt of the same tokens at 1e-4.
+With tensor cores the GPU prompt is rounded and decode is not, so there it
+compares GPU decode with the CPU's f32 prompt instead.
 
 ## Context length
 

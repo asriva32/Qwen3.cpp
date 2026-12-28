@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -22,11 +23,21 @@ ROPE_THETA = 1_000_000.0
 # Odd sizes leave partial tiles in the CUDA matmul (tile 16).
 VOCAB = 97
 PROMPT_LENGTHS = (1, 128, 129)
+# 17 leaves a partial 32-token tile in the tensor-core matmul.
+BF16_PROMPT_LENGTHS = (128, 129, 17)
 STEPS = 6  # one prefill result plus five decode steps
+PREFILL_CHUNK = 128  # kPrefillBatchSize in include/backend.h
 CONTEXT = 256
 # Far above twice the C++ tolerance, so a tolerated error cannot change the
 # greedy token.
 MIN_MARGIN = 0.06
+# The BF16 reference uses prompts whose logits move at most MAX_NOISE_ERROR
+# when every matmul output gets noise of twice the f32 epsilon. A value near a
+# BF16 rounding midpoint can round the other way on the GPU, and on some
+# prompts that alone moves a logit by 0.02.
+NOISE = 2.4e-7
+NOISE_SEEDS = 32
+MAX_NOISE_ERROR = 2.5e-4
 
 
 def match_engine_kv_precision() -> None:
@@ -46,6 +57,69 @@ def match_engine_kv_precision() -> None:
         )
 
     modeling_qwen3.eager_attention_forward = bf16_cache_attention
+
+
+@contextmanager
+def bf16_prompt_inputs(model, prompt_length: int):
+    """Round the inputs of every matmul except lm_head to BF16 for prompt tokens
+    processed in chunks of 2+ tokens, as the CUDA backend does on sm_80+.
+
+    Decode steps and one-token chunks stay f32. Rows are independent, so
+    recomputing the whole sequence matches the engine's cached run.
+    """
+    def round_prompt_rows(module, args):
+        x = args[0].clone()
+        for start in range(0, prompt_length, PREFILL_CHUNK):
+            end = min(start + PREFILL_CHUNK, prompt_length)
+            if end - start > 1:
+                x[:, start:end] = x[:, start:end].bfloat16().to(x.dtype)
+        return (x, *args[1:])
+
+    handles = [
+        module.register_forward_pre_hook(round_prompt_rows)
+        for module in model.model.modules()
+        if isinstance(module, torch.nn.Linear)
+    ]
+    try:
+        yield
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+@contextmanager
+def matmul_noise(model, seed: int):
+    generator = torch.Generator().manual_seed(seed)
+
+    def perturb(module, args, output):
+        return output * (1 + NOISE * torch.randn(output.shape, generator=generator))
+
+    handles = [
+        module.register_forward_hook(perturb)
+        for module in model.model.modules()
+        if isinstance(module, torch.nn.Linear)
+    ]
+    try:
+        yield
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+def logits_of(lines: list[str]) -> torch.Tensor:
+    return torch.tensor([[float(value) for value in line.split()[1:]] for line in lines[2:]])
+
+
+def bf16_case(model, prompt: list[int]) -> tuple[list[str], float] | None:
+    with bf16_prompt_inputs(model, len(prompt)):
+        lines, margin = reference_case(model, prompt)
+        expected = logits_of(lines)
+        for seed in range(NOISE_SEEDS):
+            with matmul_noise(model, seed):
+                noisy = logits_of(reference_case(model, prompt)[0])
+            if noisy.shape != expected.shape or (noisy - expected).abs().max() > MAX_NOISE_ERROR:
+                return None
+    return lines, margin
 
 
 def build_model() -> Qwen3ForCausalLM:
@@ -138,6 +212,7 @@ def main() -> None:
     generator = torch.Generator().manual_seed(1)
     smallest_margin = float("inf")
     lines = []
+    bf16_lines = []
     for length in PROMPT_LENGTHS:
         for _ in range(1000):
             prompt = torch.randint(2, VOCAB, (length,), generator=generator).tolist()
@@ -148,7 +223,23 @@ def main() -> None:
             raise RuntimeError(f"no prompt of length {length} has a clear margin")
         smallest_margin = min(smallest_margin, margin)
         lines += case_lines
+        if length == 1:
+            bf16_lines += case_lines
+
+    # Separate prompts, so that the f32 reference above stays as it was.
+    generator = torch.Generator().manual_seed(2)
+    for length in BF16_PROMPT_LENGTHS:
+        for _ in range(1000):
+            prompt = torch.randint(2, VOCAB, (length,), generator=generator).tolist()
+            case = bf16_case(reference, prompt)
+            if case is not None and case[1] >= MIN_MARGIN:
+                break
+        else:
+            raise RuntimeError(f"no BF16 prompt of length {length} is clear and stable")
+        smallest_margin = min(smallest_margin, case[1])
+        bf16_lines += case[0]
     (HERE / "reference_logits.txt").write_text("\n".join(lines) + "\n")
+    (HERE / "reference_logits_bf16.txt").write_text("\n".join(bf16_lines) + "\n")
     print(f"smallest top-1/top-2 margin: {smallest_margin:.4f}")
 
 

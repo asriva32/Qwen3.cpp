@@ -16,6 +16,7 @@
 
 #if QWEN3_HAS_CUDA
 int CudaDeviceCount();
+bool CudaTensorCores();
 #endif
 
 namespace {
@@ -44,6 +45,9 @@ constexpr Tolerance kQkNormRope{5e-6f, 0.0f};
 constexpr Tolerance kCacheK{5e-7f, 8e-3f};
 constexpr Tolerance kAttention{1e-5f, 0.0f};
 constexpr Tolerance kFeedForward{1e-5f, 0.0f};
+// On sm_80+ GPUs a multi-token feed-forward rounds silu(gate) * up to BF16; with
+// these shapes that moves outputs by up to 2.0e-3 in simulation.
+constexpr Tolerance kFeedForwardBf16{3e-3f, 0.0f};
 
 std::mt19937 generator(20260101);
 
@@ -70,6 +74,13 @@ std::vector<float> ToFloats(const std::vector<std::bfloat16_t>& values) {
     });
     return floats;
 }
+
+// Exact in BF16, so the GPU's BF16 rounding of multi-token matmul inputs is lossless.
+std::vector<float> RandomBf16Floats(size_t count, float low, float high) {
+    return ToFloats(RandomBfloats(count, low, high));
+}
+
+bool tensor_cores = false;
 
 struct Pair {
     Buffer cpu;
@@ -228,7 +239,7 @@ void TestMatmul(Backends& backends, int n, int m, int batch_size) {
 
 void TestMatmulAdd(Backends& backends, int n, int m, int batch_size) {
     const size_t count = static_cast<size_t>(batch_size) * n;
-    const auto in = backends.Upload(RandomFloats(static_cast<size_t>(batch_size) * m, -1.0f, 1.0f));
+    const auto in = backends.Upload(RandomBf16Floats(static_cast<size_t>(batch_size) * m, -1.0f, 1.0f));
     const auto weight = backends.Upload(RandomBfloats(static_cast<size_t>(n) * m, -0.1f, 0.1f));
     const auto x = backends.Upload(RandomFloats(count, -2.0f, 2.0f));
     const auto scratch = backends.Allocate(count * sizeof(float));
@@ -247,7 +258,7 @@ void TestMatmulAdd(Backends& backends, int n, int m, int batch_size) {
 
 void TestProjectQkv(Backends& backends, int q_dim, int kv_dim, int m, int batch_size) {
     const auto rows = static_cast<size_t>(batch_size);
-    const auto x = backends.Upload(RandomFloats(rows * m, -1.0f, 1.0f));
+    const auto x = backends.Upload(RandomBf16Floats(rows * m, -1.0f, 1.0f));
     const auto wq = backends.Upload(RandomBfloats(static_cast<size_t>(q_dim) * m, -0.1f, 0.1f));
     const auto wk = backends.Upload(RandomBfloats(static_cast<size_t>(kv_dim) * m, -0.1f, 0.1f));
     const auto wv = backends.Upload(RandomBfloats(static_cast<size_t>(kv_dim) * m, -0.1f, 0.1f));
@@ -328,7 +339,7 @@ void TestAttention(Backends& backends, int batch_size, int pos) {
 void TestFeedForward(Backends& backends, int batch_size) {
     const size_t count = static_cast<size_t>(batch_size) * kDim;
     const size_t hidden_count = static_cast<size_t>(batch_size) * kHiddenDim;
-    const auto in = backends.Upload(RandomFloats(count, -1.0f, 1.0f));
+    const auto in = backends.Upload(RandomBf16Floats(count, -1.0f, 1.0f));
     const auto w1 = backends.Upload(RandomBfloats(static_cast<size_t>(kHiddenDim) * kDim, -0.1f, 0.1f));
     const auto w2 = backends.Upload(RandomBfloats(static_cast<size_t>(kDim) * kHiddenDim, -0.1f, 0.1f));
     const auto w3 = backends.Upload(RandomBfloats(static_cast<size_t>(kHiddenDim) * kDim, -0.1f, 0.1f));
@@ -345,7 +356,10 @@ void TestFeedForward(Backends& backends, int batch_size) {
             kHiddenDim, kDim, batch_size
         );
     });
-    CompareFloats(backends, "feed_forward", batch_size, x, count, kFeedForward);
+    CompareFloats(
+        backends, "feed_forward", batch_size, x, count,
+        tensor_cores && batch_size > 1 ? kFeedForwardBf16 : kFeedForward
+    );
 }
 
 void TestSelectToken(Backends& backends, int count, bool tie) {
@@ -474,6 +488,9 @@ void TestDecodeGraph(Backends& backends) {
 
 void RunAll() {
     Backends backends;
+#if QWEN3_HAS_CUDA
+    tensor_cores = CudaTensorCores();
+#endif
     for (const int batch_size : {1, 19}) {
         TestEmbedding(backends, batch_size);
         TestRmsNorm(backends, batch_size);

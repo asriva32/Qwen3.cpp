@@ -14,6 +14,7 @@
 
 #if QWEN3_HAS_CUDA
 int CudaDeviceCount();
+bool CudaTensorCores();
 #endif
 
 namespace {
@@ -25,6 +26,10 @@ constexpr int kSkipped = 77;
 // 2.9e-6 (CPU) and 1.9e-6 (CUDA), over 30x below this and about 140x below the
 // 0.014 from caching in the wrong precision. See tests/parity/README.md.
 constexpr float kTolerance = 1e-4f;
+// With tensor cores, prompt chunks round matmul inputs to BF16, and an input near a rounding
+// midpoint can round the other way on the GPU; the fixture's noise model moves the chosen
+// prompts by up to 3.9e-4.
+constexpr float kBf16Tolerance = 5e-4f;
 
 struct Step {
     std::int32_t token = 0;
@@ -85,7 +90,7 @@ std::vector<Step> Run(const std::string& fixture, const Case& c, Device device) 
     return steps;
 }
 
-bool Check(const Case& c, const std::vector<Step>& actual) {
+bool Check(const Case& c, const std::vector<Step>& actual, float tolerance) {
     if (actual.size() != c.steps.size()) {
         std::cout << "FAIL " << c.name << ": expected " << c.steps.size()
                   << " steps, got " << actual.size() << '\n';
@@ -102,7 +107,7 @@ bool Check(const Case& c, const std::vector<Step>& actual) {
         for (std::size_t v = 0; v < expected.logits.size(); ++v) {
             const float error = std::abs(actual[i].logits[v] - expected.logits[v]);
             // Written so that a NaN fails.
-            if (!(error <= kTolerance) && failure.empty()) {
+            if (!(error <= tolerance) && failure.empty()) {
                 failure = "first at step " + std::to_string(i) + " logit " +
                     std::to_string(v) + ": expected " +
                     std::to_string(expected.logits[v]) + ", got " +
@@ -118,7 +123,7 @@ bool Check(const Case& c, const std::vector<Step>& actual) {
         }
     }
     std::cout << (failure.empty() ? "ok   " : "FAIL ") << c.name
-              << ": max logit error " << worst << " (tolerance " << kTolerance
+              << ": max logit error " << worst << " (tolerance " << tolerance
               << ")";
     if (!failure.empty()) std::cout << ", " << failure;
     std::cout << '\n';
@@ -155,7 +160,7 @@ bool CheckContextLimit(const std::string& fixture, int context_length,
         std::cout << "FAIL " << exact.name << ": " << error.what() << '\n';
         return false;
     }
-    if (!Check(exact, actual)) return false;
+    if (!Check(exact, actual, kTolerance)) return false;
 
     const std::string past = name + "_one_past";
     Model model(fixture + "/tiny.qwen3model", context_length, device);
@@ -226,6 +231,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("Unknown mode: " + mode);
         }
         Device device = Device::CPU;
+        bool tensor_cores = false;
         if (mode == "cuda") {
             std::string reason;
 #if QWEN3_HAS_CUDA
@@ -241,12 +247,18 @@ int main(int argc, char** argv) {
                 return required ? 1 : kSkipped;
             }
             device = Device::GPU;
+#if QWEN3_HAS_CUDA
+            tensor_cores = CudaTensorCores();
+#endif
         }
 
-        const auto cases = ReadCases(fixture + "/reference_logits.txt");
+        const auto cases = ReadCases(
+            fixture + (tensor_cores ? "/reference_logits_bf16.txt" : "/reference_logits.txt"));
         bool passed = true;
         for (const auto& c : cases) {
-            passed &= Check(c, Run(fixture, c, device));
+            const float tolerance =
+                tensor_cores && c.prompt.size() > 1 ? kBf16Tolerance : kTolerance;
+            passed &= Check(c, Run(fixture, c, device), tolerance);
         }
         // Decode only, a prompt that fills the context, two prefill chunks.
         for (const auto [context_length, prompt_length] :

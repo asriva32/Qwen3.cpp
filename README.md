@@ -28,6 +28,11 @@ compiler on your system, replace it with the path reported by
 `command -v nvcc`. Use a new build directory when switching CUDA compiler
 versions.
 
+The CUDA build targets compute capabilities 7.5, 8.0 and 8.9. On 8.0 and newer,
+prompt chunks of two or more tokens round matmul inputs to BF16 and use tensor
+cores; older GPUs keep f32 matmuls. To test the f32 path on a newer GPU, build
+for 7.5 only with `-DCMAKE_CUDA_ARCHITECTURES=75` in a separate build directory.
+
 CUDA is enabled when a CUDA compiler is available. For a CPU-only build that
 does not require the CUDA toolkit, configure with:
 
