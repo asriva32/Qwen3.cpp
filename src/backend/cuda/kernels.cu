@@ -763,19 +763,13 @@ __global__ void __launch_bounds__(kOutputThreads) attention_output_tiled_kernel(
     int n_heads,
     int n_kv_heads,
     const std::int32_t *start,
-    int max_seq_len,
-    int batch_size
+    int max_seq_len
 ) {
     const int slices = (head_dim + kOutputSlice - 1) / kOutputSlice;
     const int row = blockIdx.x / slices;
     const int first = (blockIdx.x % slices) * kOutputSlice;
-    const int batch = row / n_heads;
-    if (batch >= batch_size) {
-        return;
-    }
-    const int head = row % n_heads;
-    const int kv_head = head / (n_heads / n_kv_heads);
-    const int kv_len = *start + 1 + batch;
+    const int kv_head = row / (n_heads / n_kv_heads);
+    const int kv_len = *start + 1;
     const int cache_stride = n_kv_heads * head_dim;
     const int width = min(kOutputSlice, head_dim - first);
     const float *row_scores = scores + static_cast<size_t>(row) * max_seq_len;
@@ -1027,7 +1021,8 @@ void qk_norm_rope_and_update_cache(
 
 namespace {
 
-constexpr int kScoreWarps = 256 / 32;
+constexpr int kScoreThreads = 256;
+constexpr int kScoreWarps = kScoreThreads / 32;
 
 int attention_score_slots() {
     static const int slots = [] {
@@ -1039,7 +1034,7 @@ int attention_score_slots() {
             &processors, cudaDevAttrMultiProcessorCount, device
         ));
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &per_processor, attention_scores_decode_kernel, kScoreWarps * 32, 0
+            &per_processor, attention_scores_decode_kernel, kScoreThreads, 0
         ));
         return processors * per_processor;
     }();
@@ -1066,7 +1061,7 @@ void attn_gpu(
     if (batch_size == 1) {
         const int most = (max_seq_len + kScoreWarps - 1) / kScoreWarps;
         const int spread = std::clamp(attention_score_slots() / rows, 1, most);
-        attention_scores_decode_kernel<<<dim3(rows, spread), threads>>>(
+        attention_scores_decode_kernel<<<dim3(rows, spread), kScoreThreads>>>(
             atth,
             q,
             reinterpret_cast<const __nv_bfloat16*>(k),
@@ -1104,8 +1099,7 @@ void attn_gpu(
             n_heads,
             n_kv_heads,
             start,
-            max_seq_len,
-            batch_size
+            max_seq_len
         );
         CUDA_CHECK(cudaGetLastError());
         return;

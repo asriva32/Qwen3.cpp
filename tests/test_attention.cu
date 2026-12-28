@@ -25,7 +25,7 @@ void Check(cudaError_t error, const char* expression) {
 
 #define CHECK_CUDA(expression) Check((expression), #expression)
 
-// The attention kernels as they were before PR B, the reference for exact results.
+// Copies of the one-block-per-row attention kernels, the reference for exact results.
 __global__ void reference_scores_kernel(
     float* scores, const float* q, const __nv_bfloat16* k, int head_dim, int n_heads,
     int n_kv_heads, const std::int32_t* start, int max_seq_len, int batch_size
