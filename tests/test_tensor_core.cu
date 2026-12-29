@@ -284,14 +284,26 @@ void CheckFeedForward(int hidden_dim, int dim, int batch_size) {
     const Weights w2(dim, hidden_dim, 11);
     const Weights w3(hidden_dim, dim, 12);
     const DeviceBuffer<float> out(residual);
-    const DeviceBuffer<float> lin1(rows * hidden_dim), lin2(rows * hidden_dim);
-    const DeviceBuffer<std::uint16_t> rounded(rows * std::max(dim, hidden_dim));
+    const auto count = ffn_bf16_rounded_count(hidden_dim, dim, batch_size);
+    const DeviceBuffer<std::uint16_t> rounded(count);
+    const DeviceBuffer<float> scratch(2 * rows * hidden_dim);
     ffn_add_bf16_gpu(
-        out.get(), AsBf16(rounded), lin1.get(), lin2.get(), x.get(), w1.get(), w2.get(), w3.get(),
-        hidden_dim, dim, batch_size
+        out.get(), AsBf16(rounded), scratch.get(), scratch.get() + rows * hidden_dim, x.get(),
+        w1.get(), w2.get(), w3.get(), hidden_dim, dim, batch_size
     );
     const auto name = std::format("feed_forward {}x{} batch {}", hidden_dim, dim, batch_size);
-    const auto inputs = FromBits(RoundAll(input));
+    const auto bits = RoundAll(input);
+    const auto all = rounded.Read();
+    ExpectBits(
+        name + " rounded input", std::vector<std::uint16_t>(all.begin(), all.begin() + rows * dim),
+        bits
+    );
+    // Both feed-forward paths sum gate and up in the same order as the plain matmul.
+    const DeviceBuffer<std::uint16_t> inputs_bits(bits);
+    const DeviceBuffer<float> lin1(rows * hidden_dim), lin2(rows * hidden_dim);
+    matmul_bf16_gpu(lin1.get(), AsBf16(inputs_bits), w1.get(), hidden_dim, dim, batch_size);
+    matmul_bf16_gpu(lin2.get(), AsBf16(inputs_bits), w3.get(), hidden_dim, dim, batch_size);
+    const auto inputs = FromBits(bits);
     const auto gate = lin1.Read();
     const auto up = lin2.Read();
     ExpectNear(name + " gate", gate, Reference(inputs, w1.values(), hidden_dim, dim, batch_size));
@@ -299,7 +311,7 @@ void CheckFeedForward(int hidden_dim, int dim, int batch_size) {
 
     // The GPU's expf may differ from the host's in the last bit, which can move the BF16
     // rounding by one step; anything further is a bug.
-    const auto hidden = rounded.Read(rows * hidden_dim);
+    const std::vector<std::uint16_t> hidden(all.end() - rows * hidden_dim, all.end());
     for (size_t i = 0; i < hidden.size(); ++i) {
         const float value = gate[i] / (1.0f + std::exp(-gate[i])) * up[i];
         const auto expected = RoundBits(value);
@@ -506,6 +518,7 @@ int main() {
         }
         for (const int batch_size : {kMatmulSwitch, kMatmulSwitch + 1}) {
             CheckMatmul(200, 1024, batch_size, 0);
+            CheckFeedForward(1536, 128, batch_size);
         }
         CheckMatmulPaths(200, 1024, kMatmulSwitch + 1, kMatmulSwitch);
         CheckMatmulPaths(1024, 3072, kMatmulSwitch + 1, kMatmulSwitch);

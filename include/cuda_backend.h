@@ -66,7 +66,7 @@ private:
 
     void Selected();
     bool PromptAttention(int head_dim) const;
-    std::bfloat16_t* Rounded(int rows, int columns);
+    std::bfloat16_t* Rounded(std::size_t count);
 
     Buffer inputs_;
     Buffer selection_;

@@ -476,13 +476,21 @@ __device__ inline unsigned int shared_address(const void *pointer) {
     return static_cast<unsigned int>(__cvta_generic_to_shared(pointer));
 }
 
-template <bool kVector>
+__device__ inline __nv_bfloat16 silu_multiply(float gate, float up) {
+    return to_bfloat(gate / (1.0f + expf(-gate)) * up);
+}
+
+// kSilu: targets.weights[0] and [1] are the gate and up weights; each warp's first half of
+// outputs is gate rows and its second half the matching up rows, and silu(gate) * up goes to
+// hidden as BF16.
+template <bool kVector, bool kSilu>
 __global__ void __launch_bounds__(kMatmulThreads) matmul_bf16_async(
     MatmulTargets targets,
     const __nv_bfloat16 *x,
     int m,
     int batch_size,
-    bool accumulate
+    bool accumulate,
+    __nv_bfloat16 *hidden
 ) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     constexpr int kWarpTokens = kMatmulTokens / kMatmulWarpsM;
@@ -506,28 +514,26 @@ __global__ void __launch_bounds__(kMatmulThreads) matmul_bf16_async(
         : target == 1 ? targets.weights[1] : targets.weights[2];
     float *out = target == 0 ? targets.out[0] : target == 1 ? targets.out[1] : targets.out[2];
     const int n = target == 0 ? targets.n[0] : target == 1 ? targets.n[1] : targets.n[2];
-    const int first_output = tile * kMatmulOutputs;
+    constexpr int kHalf = kWarpOutputs / 2;
+    const int first_output = tile * (kSilu ? kMatmulOutputs / 2 : kMatmulOutputs);
     const int first_token = blockIdx.x * kMatmulTokens;
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     const int warp_token = (warp / kMatmulWarpsN) * kWarpTokens;
     const int warp_output = (warp % kMatmulWarpsN) * kWarpOutputs;
 
-    const auto load_rows = [&](__nv_bfloat16 *tile_rows, const __nv_bfloat16 *rows, int first,
-                               int count, int chunk, int base) {
-        const int row = chunk / kChunks;
-        const int column = base + (chunk % kChunks) * 8;
-        __nv_bfloat16 *destination = tile_rows + row * kMatmulRow + (chunk % kChunks) * 8;
+    const auto copy_chunk = [&](__nv_bfloat16 *destination, const __nv_bfloat16 *rows, int index,
+                                int count, int column) {
         if constexpr (kVector) {
-            const bool valid = first + row < count && column < m;
-            const auto *source = rows + (valid ? static_cast<size_t>(first + row) * m + column : 0);
+            const bool valid = index < count && column < m;
+            const auto *source = rows + (valid ? static_cast<size_t>(index) * m + column : 0);
             asm volatile(
                 "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                 :: "r"(shared_address(destination)), "l"(source), "r"(valid ? 16 : 0)
             );
         } else {
             *reinterpret_cast<uint4*>(destination) =
-                load_eight(rows, first + row, count, column, m, false);
+                load_eight(rows, index, count, column, m, false);
         }
     };
     const auto load = [&](int stage, int step) {
@@ -536,13 +542,25 @@ __global__ void __launch_bounds__(kMatmulThreads) matmul_bf16_async(
         const int base = step * kMatmulStep;
 #pragma unroll
         for (int i = 0; i < kTokenLoads; ++i) {
-            load_rows(x_tile, x, first_token, batch_size, threadIdx.x + i * kMatmulThreads, base);
+            const int chunk = threadIdx.x + i * kMatmulThreads;
+            const int row = chunk / kChunks;
+            const int part = (chunk % kChunks) * 8;
+            copy_chunk(
+                x_tile + row * kMatmulRow + part, x, first_token + row, batch_size, base + part
+            );
         }
 #pragma unroll
         for (int i = 0; i < kWeightLoads; ++i) {
-            load_rows(
-                weight_tile, weights, first_output, n, threadIdx.x + i * kMatmulThreads, base
-            );
+            const int chunk = threadIdx.x + i * kMatmulThreads;
+            const int row = chunk / kChunks;
+            const int part = (chunk % kChunks) * 8;
+            const __nv_bfloat16 *rows = weights;
+            int index = first_output + row;
+            if constexpr (kSilu) {
+                rows = row % kWarpOutputs < kHalf ? targets.weights[0] : targets.weights[1];
+                index = first_output + row / kWarpOutputs * kHalf + row % kHalf;
+            }
+            copy_chunk(weight_tile + row * kMatmulRow + part, rows, index, n, base + part);
         }
     };
 
@@ -604,6 +622,38 @@ __global__ void __launch_bounds__(kMatmulThreads) matmul_bf16_async(
     }
     asm volatile("cp.async.wait_group 0;\n");
 
+    if constexpr (kSilu) {
+        const bool pairs =
+            n % 2 == 0 && reinterpret_cast<uintptr_t>(hidden) % sizeof(__nv_bfloat162) == 0;
+#pragma unroll
+        for (int t = 0; t < kTokenFragments; ++t) {
+#pragma unroll
+            for (int o = 0; o < kOutputFragments / 2; ++o) {
+                const int output = first_output + warp_output / 2 + o * 8 + 2 * (lane % 4);
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const int token = first_token + warp_token + t * 16 + lane / 4 + 8 * half;
+                    if (token >= batch_size || output >= n) {
+                        continue;
+                    }
+                    const float *gate = sums[t][o] + 2 * half;
+                    const float *up = sums[t][o + kOutputFragments / 2] + 2 * half;
+                    __nv_bfloat16 *destination = hidden + static_cast<size_t>(token) * n + output;
+                    const __nv_bfloat16 first = silu_multiply(gate[0], up[0]);
+                    if (pairs) {
+                        *reinterpret_cast<__nv_bfloat162*>(destination) =
+                            __halves2bfloat162(first, silu_multiply(gate[1], up[1]));
+                    } else {
+                        destination[0] = first;
+                        if (output + 1 < n) {
+                            destination[1] = silu_multiply(gate[1], up[1]);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     const bool pairs = n % 2 == 0 && reinterpret_cast<uintptr_t>(out) % sizeof(float2) == 0;
 #pragma unroll
     for (int t = 0; t < kTokenFragments; ++t) {
@@ -637,14 +687,14 @@ __global__ void __launch_bounds__(kMatmulThreads) matmul_bf16_async(
 #endif
 }
 
-template <bool kVector>
+template <bool kVector, bool kSilu>
 void launch_matmul_bf16_async(
     const MatmulTargets &targets, int tiles, const __nv_bfloat16 *x, int m, int batch_size,
-    bool accumulate
+    bool accumulate, __nv_bfloat16 *hidden
 ) {
     const dim3 grid((batch_size + kMatmulTokens - 1) / kMatmulTokens, tiles);
-    matmul_bf16_async<kVector><<<grid, kMatmulThreads, kMatmulSharedBytes>>>(
-        targets, x, m, batch_size, accumulate
+    matmul_bf16_async<kVector, kSilu><<<grid, kMatmulThreads, kMatmulSharedBytes>>>(
+        targets, x, m, batch_size, accumulate, hidden
     );
 }
 
@@ -666,9 +716,32 @@ void matmul_bf16_targets(
         vector = vector && (i >= count || aligned_rows(targets.weights[i], m));
     }
     if (vector) {
-        launch_matmul_bf16_async<true>(targets, tiles, rows, m, batch_size, accumulate);
+        launch_matmul_bf16_async<true, false>(
+            targets, tiles, rows, m, batch_size, accumulate, nullptr
+        );
     } else {
-        launch_matmul_bf16_async<false>(targets, tiles, rows, m, batch_size, accumulate);
+        launch_matmul_bf16_async<false, false>(
+            targets, tiles, rows, m, batch_size, accumulate, nullptr
+        );
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void matmul_silu_bf16(
+    __nv_bfloat16 *hidden, const std::bfloat16_t *x, const std::bfloat16_t *gate,
+    const std::bfloat16_t *up, int hidden_dim, int m, int batch_size
+) {
+    const auto *rows = reinterpret_cast<const __nv_bfloat16*>(x);
+    MatmulTargets targets{};
+    targets.weights[0] = reinterpret_cast<const __nv_bfloat16*>(gate);
+    targets.weights[1] = reinterpret_cast<const __nv_bfloat16*>(up);
+    targets.n[0] = hidden_dim;
+    const int tiles = (hidden_dim + kMatmulOutputs / 2 - 1) / (kMatmulOutputs / 2);
+    targets.tiles[0] = tiles;
+    if (aligned_rows(rows, m) && aligned_rows(gate, m) && aligned_rows(up, m)) {
+        launch_matmul_bf16_async<true, true>(targets, tiles, rows, m, batch_size, false, hidden);
+    } else {
+        launch_matmul_bf16_async<false, true>(targets, tiles, rows, m, batch_size, false, hidden);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -687,8 +760,7 @@ __global__ void silu_multiply_round_kernel(
     const auto index =
         static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index < count) {
-        const float value = first[index];
-        out[index] = to_bfloat(value / (1.0f + expf(-value)) * second[index]);
+        out[index] = silu_multiply(first[index], second[index]);
     }
 }
 
@@ -1949,7 +2021,7 @@ bool bf16_matmul_cuda() {
         CUDA_CHECK(cudaGetDevice(&device));
         CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
         cudaFuncAttributes attributes{};
-        CUDA_CHECK(cudaFuncGetAttributes(&attributes, matmul_bf16_async<true>));
+        CUDA_CHECK(cudaFuncGetAttributes(&attributes, matmul_bf16_async<true, false>));
         return major >= 8 && attributes.ptxVersion >= 80;
     }();
     return available;
@@ -2021,6 +2093,11 @@ void matmul_add_bf16_gpu(
     matmul_bf16_gpu(out, rounded, weights, n, m, batch_size, true);
 }
 
+size_t ffn_bf16_rounded_count(int hidden_dim, int dim, int batch_size) {
+    const auto rows = static_cast<size_t>(batch_size);
+    return (rows * dim + 7) / 8 * 8 + rows * hidden_dim;
+}
+
 void ffn_add_bf16_gpu(
     float *out,
     std::bfloat16_t *rounded,
@@ -2035,22 +2112,30 @@ void ffn_add_bf16_gpu(
     int batch_size
 ) {
     round_bf16_gpu(rounded, x, static_cast<size_t>(batch_size) * dim);
-    MatmulTargets targets{};
-    targets.weights[0] = reinterpret_cast<const __nv_bfloat16*>(w1);
-    targets.weights[1] = reinterpret_cast<const __nv_bfloat16*>(w3);
-    targets.out[0] = lin1;
-    targets.out[1] = lin2;
-    targets.n[0] = hidden_dim;
-    targets.n[1] = hidden_dim;
-    matmul_bf16_targets(targets, 2, rounded, dim, batch_size, false);
-    constexpr int threads = 256;
     const auto count = static_cast<size_t>(batch_size) * hidden_dim;
-    const auto blocks = static_cast<unsigned int>((count + threads - 1) / threads);
-    silu_multiply_round_kernel<<<blocks, threads>>>(
-        reinterpret_cast<__nv_bfloat16*>(rounded), lin1, lin2, count
-    );
-    CUDA_CHECK(cudaGetLastError());
-    matmul_bf16_gpu(out, rounded, w2, dim, hidden_dim, batch_size, true);
+    std::bfloat16_t *hidden =
+        rounded + ffn_bf16_rounded_count(hidden_dim, dim, batch_size) - count;
+    if (batch_size > kMatmulSwitch) {
+        matmul_silu_bf16(
+            reinterpret_cast<__nv_bfloat16*>(hidden), rounded, w1, w3, hidden_dim, dim, batch_size
+        );
+    } else {
+        MatmulTargets targets{};
+        targets.weights[0] = reinterpret_cast<const __nv_bfloat16*>(w1);
+        targets.weights[1] = reinterpret_cast<const __nv_bfloat16*>(w3);
+        targets.out[0] = lin1;
+        targets.out[1] = lin2;
+        targets.n[0] = hidden_dim;
+        targets.n[1] = hidden_dim;
+        matmul_bf16_targets(targets, 2, rounded, dim, batch_size, false);
+        constexpr int threads = 256;
+        const auto blocks = static_cast<unsigned int>((count + threads - 1) / threads);
+        silu_multiply_round_kernel<<<blocks, threads>>>(
+            reinterpret_cast<__nv_bfloat16*>(hidden), lin1, lin2, count
+        );
+        CUDA_CHECK(cudaGetLastError());
+    }
+    matmul_bf16_gpu(out, hidden, w2, dim, hidden_dim, batch_size, true);
 }
 
 void add_gpu(float *destination, const float *source, size_t count) {
@@ -2136,8 +2221,10 @@ extern "C" void load_kernels_cuda() {
         matmul_tiled<2, 2>,
         matmul_tiled<4, 4>,
         matmul_bf16_mma<1, 1, 64>,
-        matmul_bf16_async<true>,
-        matmul_bf16_async<false>,
+        matmul_bf16_async<true, false>,
+        matmul_bf16_async<false, false>,
+        matmul_bf16_async<true, true>,
+        matmul_bf16_async<false, true>,
         round_bf16_kernel,
         silu_multiply_round_kernel,
         matvec_warp,

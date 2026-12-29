@@ -131,7 +131,9 @@ auto CudaBackend::MatmulAdd(
     int n, int m, int batch_size
 ) -> void {
     if (batch_size > 1 && tensor_cores_) {
-        matmul_add_bf16_gpu(x, Rounded(batch_size, m), in, weight, n, m, batch_size);
+        matmul_add_bf16_gpu(
+            x, Rounded(static_cast<std::size_t>(batch_size) * m), in, weight, n, m, batch_size
+        );
         return;
     }
     matmul_add_gpu(x, scratch, in, weight, n, m, batch_size);
@@ -144,7 +146,8 @@ auto CudaBackend::ProjectQkv(
 ) -> void {
     if (batch_size > 1 && tensor_cores_) {
         project_qkv_bf16_gpu(
-            q, k, v, Rounded(batch_size, m), x, wq, wk, wv, q_dim, kv_dim, m, batch_size
+            q, k, v, Rounded(static_cast<std::size_t>(batch_size) * m), x, wq, wk, wv, q_dim,
+            kv_dim, m, batch_size
         );
         return;
     }
@@ -191,16 +194,16 @@ auto CudaBackend::FeedForward(
 ) -> void {
     if (batch_size > 1 && tensor_cores_) {
         ffn_add_bf16_gpu(
-            x, Rounded(batch_size, std::max(dim, hidden_dim)), lin1, lin2, in, w1, w2, w3,
-            hidden_dim, dim, batch_size
+            x, Rounded(ffn_bf16_rounded_count(hidden_dim, dim, batch_size)), lin1, lin2, in, w1,
+            w2, w3, hidden_dim, dim, batch_size
         );
         return;
     }
     ffn_add_gpu(x, scratch, lin1, lin2, in, w1, w2, w3, hidden_dim, dim, batch_size);
 }
 
-auto CudaBackend::Rounded(int rows, int columns) -> std::bfloat16_t* {
-    const auto size = static_cast<std::size_t>(rows) * columns * sizeof(std::bfloat16_t);
+auto CudaBackend::Rounded(std::size_t count) -> std::bfloat16_t* {
+    const auto size = count * sizeof(std::bfloat16_t);
     if (rounded_.Size() < size) {
         synchronize_cuda();
         rounded_ = Allocate(size);

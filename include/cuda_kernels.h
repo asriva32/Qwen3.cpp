@@ -45,6 +45,8 @@ constexpr int kMatmulSwitch = 96;
 void  matmul_bf16_gpu(float *out, const std::bfloat16_t *x, const std::bfloat16_t *weights, int n, int m, int batch_size, bool accumulate = false);
 void  project_qkv_bf16_gpu(float *q, float *k, float *v, std::bfloat16_t *rounded, const float *x, const std::bfloat16_t *wq, const std::bfloat16_t *wk, const std::bfloat16_t *wv, int q_dim, int kv_dim, int m, int batch_size);
 void  matmul_add_bf16_gpu(float *out, std::bfloat16_t *rounded, const float *x, const std::bfloat16_t *weights, int n, int m, int batch_size);
+// rounded holds ffn_bf16_rounded_count elements: the rounded input, then silu(gate) * up.
+size_t ffn_bf16_rounded_count(int hidden_dim, int dim, int batch_size);
 void  ffn_add_bf16_gpu(float *out, std::bfloat16_t *rounded, float *lin1, float *lin2, const float *x, const std::bfloat16_t *w1, const std::bfloat16_t *w2, const std::bfloat16_t *w3, int hidden_dim, int dim, int batch_size);
 void  add_gpu(float *destination, const float *source, size_t count);
 void  embedding_gpu(float *out, const std::bfloat16_t *table, const std::int32_t *tokens, int dim, int batch_size);
