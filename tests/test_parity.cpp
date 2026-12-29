@@ -146,7 +146,7 @@ bool CheckContextLimit(const std::string& fixture, int context_length,
 
     Case roomy;
     roomy.name = name + "_exact_fit";
-    roomy.context_length = 256;
+    roomy.context_length = std::max(256, 2 * context_length);
     roomy.prompt = OverflowPrompt(prompt_length);
     roomy.steps.resize(fit);
     roomy.steps = Run(fixture, roomy, device);
@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
         }
         // Decode only, a prompt that fills the context, two prefill chunks.
         for (const auto [context_length, prompt_length] :
-             {std::pair{16, 12}, std::pair{16, 16}, std::pair{130, 129}}) {
+             {std::pair{16, 12}, std::pair{16, 16}, std::pair{130, 129}, std::pair{536, 530}}) {
             passed &= CheckContextLimit(fixture, context_length, prompt_length, device);
         }
         passed &= CheckPromptTooLong(fixture, 16, device);

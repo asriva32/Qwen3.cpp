@@ -8,7 +8,8 @@
 
 namespace {
 
-constexpr std::size_t kInputsSize = (2 + kPrefillBatchSize) * sizeof(std::int32_t);
+constexpr std::size_t kLargestChunk = 512;
+constexpr std::size_t kInputsSize = (2 + kLargestChunk) * sizeof(std::int32_t);
 constexpr int kTokenRing = 8;
 constexpr std::size_t kTokenRingSize = kTokenRing * sizeof(std::int32_t);
 
@@ -52,8 +53,20 @@ auto CudaBackend::Synchronize() -> void {
     synchronize_cuda();
 }
 
+auto CudaBackend::PromptChunk() const -> std::size_t {
+    return tensor_cores_ ? kLargestChunk : 128;
+}
+
+auto CudaBackend::AttentionScoreRows(int head_dim) const -> std::size_t {
+    return PromptAttention(head_dim) ? 1 : PromptChunk();
+}
+
+auto CudaBackend::PromptAttention(int head_dim) const -> bool {
+    return tensor_cores_ && head_dim <= kPromptAttentionMaxHeadDim;
+}
+
 auto CudaBackend::SetInputs(std::span<const std::int32_t> tokens, int pos) -> void {
-    CheckInputCount(tokens.size());
+    CheckInputCount(tokens.size(), PromptChunk());
     wait_event_cuda(inputs_copied_.get());
     auto* staged = staged_inputs_.Get<std::int32_t>();
     staged[0] = pos;
@@ -158,6 +171,13 @@ auto CudaBackend::Attention(
     int head_dim, int n_heads, int n_kv_heads,
     int max_seq_len, int batch_size
 ) -> void {
+    if (batch_size > 1 && PromptAttention(head_dim)) {
+        attn_prompt_bf16_gpu(
+            out, q, cache_k, cache_v, head_dim, n_heads, n_kv_heads, inputs_.Get<std::int32_t>(),
+            batch_size
+        );
+        return;
+    }
     attn_gpu(
         out, scores, q, cache_k, cache_v,
         head_dim, n_heads, n_kv_heads, inputs_.Get<std::int32_t>(), max_seq_len, batch_size

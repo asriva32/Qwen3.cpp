@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <format>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -13,6 +14,8 @@
 #include <vector>
 
 #include "backend.h"
+#include "config.h"
+#include "state.h"
 
 #if QWEN3_HAS_CUDA
 int CudaDeviceCount();
@@ -48,6 +51,9 @@ constexpr Tolerance kFeedForward{1e-5f, 0.0f};
 // On sm_80+ GPUs a multi-token feed-forward rounds silu(gate) * up to BF16; with
 // these shapes that moves outputs by up to 2.0e-3 in simulation.
 constexpr Tolerance kFeedForwardBf16{3e-3f, 0.0f};
+// Multi-token attention there rounds the query and the softmax weights to BF16; with these
+// shapes that moves outputs by up to 1.0e-2 in simulation.
+constexpr Tolerance kAttentionBf16{2e-2f, 0.0f};
 
 std::mt19937 generator(20260101);
 
@@ -332,7 +338,50 @@ void TestAttention(Backends& backends, int batch_size, int pos) {
         );
     });
     CompareFloats(
-        backends, "attention_pos" + std::to_string(pos), batch_size, out, q_count, kAttention
+        backends, "attention_pos" + std::to_string(pos), batch_size, out, q_count,
+        tensor_cores && batch_size > 1 ? kAttentionBf16 : kAttention
+    );
+}
+
+void TestAttentionWithState(Backends& backends, int head_dim, int batch_size, int pos) {
+    const Config config(std::format(
+        R"({{"act_type":"silu","arch":"Qwen3ForCausalLM","attention_bias":false,"bos_token_id":1,)"
+        R"("dim":{},"dtype":"bf16","eos_token_id":2,"head_dim":{},"hidden_dim":{},)"
+        R"("max_seq_len":{},"n_heads":{},"n_kv_heads":{},"n_layers":1,"norm_eps":0.000001,)"
+        R"("qk_norm":true,"rope_theta":1000000.0,"rotary_dim":{},"tie_word_embeddings":true,)"
+        R"("vocab_size":{}}})",
+        kDim, head_dim, kHiddenDim, kMaxSeqLen, kHeads, kKvHeads, head_dim, kVocab
+    ));
+    const State cpu_state(&config, backends.Cpu());
+    const State cuda_state(&config, backends.Cuda());
+    const bool prompt_kernel = tensor_cores && head_dim <= 128;
+    const size_t rows = prompt_kernel ? 1 : std::min<size_t>(kMaxSeqLen, tensor_cores ? 512 : 128);
+    const size_t expected_size = rows * kHeads * kMaxSeqLen * sizeof(float);
+    const auto name = "attention_state_head_dim" + std::to_string(head_dim);
+    if (cuda_state.attn_scores.Size() != expected_size) {
+        std::cout << "FAILED " << name << ": score buffer of " << cuda_state.attn_scores.Size()
+                  << " bytes, expected " << expected_size << '\n';
+        ++failures;
+    }
+    const size_t q_count = static_cast<size_t>(batch_size) * kHeads * head_dim;
+    const size_t cache_count = static_cast<size_t>(kMaxSeqLen) * kKvHeads * head_dim;
+    const auto q = backends.Upload(RandomFloats(q_count, -2.0f, 2.0f));
+    const auto cache_k = backends.Upload(RandomBfloats(cache_count, -2.0f, 2.0f));
+    const auto cache_v = backends.Upload(RandomBfloats(cache_count, -2.0f, 2.0f));
+    const auto out = backends.Allocate(q_count * sizeof(float));
+    SetInputs(backends, std::vector<std::int32_t>(static_cast<size_t>(batch_size)), pos);
+    RunOnBoth(backends, [&](Backend& backend, auto on) {
+        const State& state = &backend == &backends.Cpu() ? cpu_state : cuda_state;
+        backend.Attention(
+            on(out).template Get<float>(), state.attn_scores.Get<float>(),
+            on(q).template Get<float>(),
+            on(cache_k).template Get<std::bfloat16_t>(),
+            on(cache_v).template Get<std::bfloat16_t>(),
+            head_dim, kHeads, kKvHeads, kMaxSeqLen, batch_size
+        );
+    });
+    CompareFloats(
+        backends, name, batch_size, out, q_count, prompt_kernel ? kAttentionBf16 : kAttention
     );
 }
 
@@ -507,6 +556,8 @@ void RunAll() {
         }
         TestFeedForward(backends, batch_size);
     }
+    TestAttentionWithState(backends, kHeadDim, 19, 7);
+    TestAttentionWithState(backends, 144, 40, 20);
     TestSelectToken(backends, 151936, false);
     TestSelectToken(backends, 151936, true);
     TestSelectToken(backends, 97, true);

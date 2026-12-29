@@ -37,6 +37,8 @@ public:
     void Download(void* host, const void* device, std::size_t size) override;
     void Synchronize() override;
 
+    std::size_t PromptChunk() const override;
+    std::size_t AttentionScoreRows(int head_dim) const override;
     void SetInputs(std::span<const std::int32_t> tokens, int pos) override;
     void Embedding(
         float* out, const std::bfloat16_t* table, int dim, int batch_size

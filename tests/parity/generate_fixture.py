@@ -23,21 +23,72 @@ ROPE_THETA = 1_000_000.0
 # Odd sizes leave partial tiles in the CUDA matmul (tile 16).
 VOCAB = 97
 PROMPT_LENGTHS = (1, 128, 129)
-# 17 leaves a partial 32-token tile in the tensor-core matmul.
-BF16_PROMPT_LENGTHS = (128, 129, 17)
+# 17 leaves a partial 32-token tile in the tensor-core matmul; 530 takes two
+# prompt chunks, the second attending across 512 cached tokens.
+BF16_PROMPT_LENGTHS = (129, 17, 530)
+# Candidates are drawn in this order, so 128 keeps the later prompts unchanged.
+BF16_DRAWN_LENGTHS = (128, 129, 17, 530)
+# Chosen by the stricter search in the README, which this script does not run.
+BF16_PINNED = {530: 193}
 STEPS = 6  # one prefill result plus five decode steps
-PREFILL_CHUNK = 128  # kPrefillBatchSize in include/backend.h
+BF16_PROMPT_CHUNK = 512  # CudaBackend::PromptChunk() with tensor cores
+ATTENTION_TILE = 64  # keys per step of the tensor-core prompt attention
 CONTEXT = 256
 # Far above twice the C++ tolerance, so a tolerated error cannot change the
 # greedy token.
 MIN_MARGIN = 0.06
-# The BF16 reference uses prompts whose logits move at most MAX_NOISE_ERROR
-# when every matmul output gets noise of twice the f32 epsilon. A value near a
-# BF16 rounding midpoint can round the other way on the GPU, and on some
-# prompts that alone moves a logit by 0.02.
+# A value near a BF16 rounding midpoint can round the other way on the GPU, and
+# on some prompts that alone moves a logit by 0.02. The BF16 reference uses
+# prompts whose logits move at most MAX_NOISE_ERROR (half the C++ tolerance)
+# when every sum runs in another f32 order, in each of NOISE_SEEDS orders. Of
+# the first CANDIDATES prompts that do, it takes the one that moves least when
+# every matmul output and attention score is instead scaled by 1 + NOISE * N(0, 1);
+# prompt_17 must stay within MAX_NOISE_ERROR there too.
 NOISE = 2.4e-7
 NOISE_SEEDS = 32
 MAX_NOISE_ERROR = 2.5e-4
+CANDIDATES = 300
+
+# Query rows of multi-token prompt chunks while a BF16 reference runs, and the
+# generators of the noise trial that is running.
+prompt_rows: list[range] = []
+order_noise: list[torch.Generator] = []
+score_noise: list[torch.Generator] = []
+
+
+def prompt_attention(query, key, value, scaling, rows: range) -> torch.Tensor:
+    """The tensor-core prompt attention for the given query rows: the query is
+    rounded to BF16, keys are taken in tiles of 64 with a running f32 maximum and
+    sum, and each tile's weights exp(score - running maximum) are rounded to BF16
+    before they multiply V. Returns (batch, heads, rows, head_dim).
+    """
+    q = query[:, :, rows.start : rows.stop].bfloat16().float()
+    if order_noise:
+        order = torch.randperm(q.shape[-1], generator=order_noise[0])
+        q, key = q[..., order], key[..., order]
+    scores = torch.matmul(q, key.transpose(2, 3)) * scaling
+    if score_noise:
+        scores = scores * (1 + NOISE * torch.randn(scores.shape, generator=score_noise[0]))
+    positions = torch.arange(key.shape[2])
+    visible = positions[None, :] <= torch.arange(rows.start, rows.stop)[:, None]
+    scores = scores.masked_fill(~visible, float("-inf"))
+    shape = scores.shape[:-1]
+    maximum = torch.full(shape, float("-inf"))
+    total = torch.zeros(shape)
+    output = torch.zeros(*shape, value.shape[-1])
+    for base in range(0, rows.stop, ATTENTION_TILE):
+        tile = scores[..., base : base + ATTENTION_TILE]
+        following = torch.maximum(maximum, tile.amax(-1))
+        factor = torch.exp(maximum - following)
+        weights = torch.exp(tile - following[..., None])
+        values = value[:, :, base : base + ATTENTION_TILE]
+        if order_noise:
+            order = torch.randperm(weights.shape[-1], generator=order_noise[0])
+            weights, values = weights[..., order], values[..., order, :]
+        total = total * factor + weights.sum(-1)
+        output = output * factor[..., None] + torch.matmul(weights.bfloat16().float(), values)
+        maximum = following
+    return output / total[..., None]
 
 
 def match_engine_kv_precision() -> None:
@@ -50,29 +101,44 @@ def match_engine_kv_precision() -> None:
     """
     attention = modeling_qwen3.eager_attention_forward
 
-    def bf16_cache_attention(module, query, key, value, *args, **kwargs):
-        return attention(
-            module, query, key.bfloat16().float(), value.bfloat16().float(),
-            *args, **kwargs,
+    def bf16_cache_attention(module, query, key, value, attention_mask, scaling, *args, **kwargs):
+        key = key.bfloat16().float()
+        value = value.bfloat16().float()
+        output, weights = attention(
+            module, query, key, value, attention_mask, scaling, *args, **kwargs,
         )
+        if prompt_rows:
+            key = modeling_qwen3.repeat_kv(key, module.num_key_value_groups)
+            value = modeling_qwen3.repeat_kv(value, module.num_key_value_groups)
+            output = output.clone()
+            for rows in prompt_rows:
+                output[:, rows.start : rows.stop] = prompt_attention(
+                    query, key, value, scaling, rows
+                ).transpose(1, 2)
+        return output, weights
 
     modeling_qwen3.eager_attention_forward = bf16_cache_attention
 
 
 @contextmanager
 def bf16_prompt_inputs(model, prompt_length: int):
-    """Round the inputs of every matmul except lm_head to BF16 for prompt tokens
-    processed in chunks of 2+ tokens, as the CUDA backend does on sm_80+.
+    """Round the inputs of every matmul except lm_head to BF16, and use the
+    tensor-core prompt attention, for prompt tokens processed in chunks of 2+
+    tokens, as the CUDA backend does on sm_80+.
 
     Decode steps and one-token chunks stay f32. Rows are independent, so
     recomputing the whole sequence matches the engine's cached run.
     """
+    chunks = [
+        range(start, min(start + BF16_PROMPT_CHUNK, prompt_length))
+        for start in range(0, prompt_length, BF16_PROMPT_CHUNK)
+    ]
+    chunks = [rows for rows in chunks if len(rows) > 1]
+
     def round_prompt_rows(module, args):
         x = args[0].clone()
-        for start in range(0, prompt_length, PREFILL_CHUNK):
-            end = min(start + PREFILL_CHUNK, prompt_length)
-            if end - start > 1:
-                x[:, start:end] = x[:, start:end].bfloat16().to(x.dtype)
+        for rows in chunks:
+            x[:, rows.start : rows.stop] = x[:, rows.start : rows.stop].bfloat16().to(x.dtype)
         return (x, *args[1:])
 
     handles = [
@@ -80,9 +146,33 @@ def bf16_prompt_inputs(model, prompt_length: int):
         for module in model.model.modules()
         if isinstance(module, torch.nn.Linear)
     ]
+    prompt_rows[:] = chunks
     try:
         yield
     finally:
+        prompt_rows.clear()
+        for handle in handles:
+            handle.remove()
+
+
+@contextmanager
+def summation_order(model, seed: int):
+    generator = torch.Generator().manual_seed(seed)
+
+    def reorder(module, args, output):
+        order = torch.randperm(args[0].shape[-1], generator=generator)
+        return torch.nn.functional.linear(args[0][..., order], module.weight[:, order])
+
+    handles = [
+        module.register_forward_hook(reorder)
+        for module in model.model.modules()
+        if isinstance(module, torch.nn.Linear)
+    ]
+    order_noise[:] = [generator]
+    try:
+        yield
+    finally:
+        order_noise.clear()
         for handle in handles:
             handle.remove()
 
@@ -99,9 +189,11 @@ def matmul_noise(model, seed: int):
         for module in model.model.modules()
         if isinstance(module, torch.nn.Linear)
     ]
+    score_noise[:] = [generator]
     try:
         yield
     finally:
+        score_noise.clear()
         for handle in handles:
             handle.remove()
 
@@ -110,16 +202,36 @@ def logits_of(lines: list[str]) -> torch.Tensor:
     return torch.tensor([[float(value) for value in line.split()[1:]] for line in lines[2:]])
 
 
-def bf16_case(model, prompt: list[int]) -> tuple[list[str], float] | None:
+def noise_error(model, prompt, expected, noise, limit: float) -> float:
+    """The largest logit change over NOISE_SEEDS trials, or the first one above limit."""
+    worst = 0.0
+    for seed in range(NOISE_SEEDS):
+        with noise(model, seed):
+            noisy = logits_of(reference_case(model, prompt)[0])
+        if noisy.shape != expected.shape:
+            return float("inf")
+        worst = max(worst, float((noisy - expected).abs().max()))
+        if worst > limit:
+            break
+    return worst
+
+
+def bf16_case(model, prompt: list[int], best: float):
+    """(lines, margin, order error, scale error) for a prompt that qualifies and
+    moves less than best under scaled noise, else None."""
     with bf16_prompt_inputs(model, len(prompt)):
         lines, margin = reference_case(model, prompt)
+        if margin < MIN_MARGIN:
+            return None
         expected = logits_of(lines)
-        for seed in range(NOISE_SEEDS):
-            with matmul_noise(model, seed):
-                noisy = logits_of(reference_case(model, prompt)[0])
-            if noisy.shape != expected.shape or (noisy - expected).abs().max() > MAX_NOISE_ERROR:
-                return None
-    return lines, margin
+        order = noise_error(model, prompt, expected, summation_order, MAX_NOISE_ERROR)
+        if order > MAX_NOISE_ERROR:
+            return None
+        limit = min(best, MAX_NOISE_ERROR) if len(prompt) == 17 else best
+        scaled = noise_error(model, prompt, expected, matmul_noise, limit)
+        if scaled > limit or scaled == best:
+            return None
+    return lines, margin, order, scaled
 
 
 def build_model() -> Qwen3ForCausalLM:
@@ -154,7 +266,8 @@ def build_model() -> Qwen3ForCausalLM:
 def reference_case(model, prompt: list[int]) -> tuple[list[str], float]:
     length = len(prompt)
     sequence = list(prompt)
-    lines = [f"case prompt_{length} {CONTEXT} {length} {STEPS} {VOCAB}"]
+    context = max(CONTEXT, length + STEPS)
+    lines = [f"case prompt_{length} {context} {length} {STEPS} {VOCAB}"]
     lines.append(" ".join(map(str, prompt)))
     smallest_margin = float("inf")
     for _ in range(STEPS):
@@ -228,16 +341,26 @@ def main() -> None:
 
     # Separate prompts, so that the f32 reference above stays as it was.
     generator = torch.Generator().manual_seed(2)
-    for length in BF16_PROMPT_LENGTHS:
-        for _ in range(1000):
-            prompt = torch.randint(2, VOCAB, (length,), generator=generator).tolist()
-            case = bf16_case(reference, prompt)
-            if case is not None and case[1] >= MIN_MARGIN:
-                break
-        else:
+    for length in BF16_DRAWN_LENGTHS:
+        prompts = [torch.randint(2, VOCAB, (length,), generator=generator).tolist()
+                   for _ in range(CANDIDATES)]
+        if length not in BF16_PROMPT_LENGTHS:
+            continue
+        chosen, index = None, 0
+        for candidate, prompt in enumerate(prompts, 1):
+            if BF16_PINNED.get(length, candidate) != candidate:
+                continue
+            case = bf16_case(reference, prompt, chosen[3] if chosen else float("inf"))
+            if case is not None:
+                chosen, index = case, candidate
+        if chosen is None:
             raise RuntimeError(f"no BF16 prompt of length {length} is clear and stable")
-        smallest_margin = min(smallest_margin, case[1])
-        bf16_lines += case[0]
+        print(
+            f"prompt_{length}: candidate {index}, margin {chosen[1]:.4f}, "
+            f"order error {chosen[2]:.3g}, scaled-noise error {chosen[3]:.3g}"
+        )
+        smallest_margin = min(smallest_margin, chosen[1])
+        bf16_lines += chosen[0]
     (HERE / "reference_logits.txt").write_text("\n".join(lines) + "\n")
     (HERE / "reference_logits_bf16.txt").write_text("\n".join(bf16_lines) + "\n")
     print(f"smallest top-1/top-2 margin: {smallest_margin:.4f}")

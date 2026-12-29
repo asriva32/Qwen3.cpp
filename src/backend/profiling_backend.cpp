@@ -90,6 +90,14 @@ auto ProfilingBackend::Synchronize() -> void {
     Time("synchronize", [&] { inner_->Synchronize(); });
 }
 
+auto ProfilingBackend::PromptChunk() const -> std::size_t {
+    return inner_->PromptChunk();
+}
+
+auto ProfilingBackend::AttentionScoreRows(int head_dim) const -> std::size_t {
+    return inner_->AttentionScoreRows(head_dim);
+}
+
 auto ProfilingBackend::SetInputs(std::span<const std::int32_t> tokens, int pos) -> void {
     inner_->SetInputs(tokens, pos);
 }

@@ -1,6 +1,7 @@
 #include "backend.h"
 
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include "cpu_backend.h"
@@ -39,9 +40,9 @@ auto Buffer::Release() noexcept -> void {
     free_ = nullptr;
 }
 
-auto CheckInputCount(std::size_t count) -> void {
-    if (count == 0 || count > kPrefillBatchSize) {
-        throw std::invalid_argument("a forward pass takes 1 to 128 tokens");
+auto CheckInputCount(std::size_t count, std::size_t limit) -> void {
+    if (count == 0 || count > limit) {
+        throw std::invalid_argument("a forward pass takes 1 to " + std::to_string(limit) + " tokens");
     }
 }
 
