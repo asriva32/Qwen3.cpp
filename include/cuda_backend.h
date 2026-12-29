@@ -2,6 +2,7 @@
 #define CUDA_BACKEND_H
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 #include "backend.h"
 
@@ -68,6 +69,19 @@ private:
     bool PromptAttention(int head_dim) const;
     std::bfloat16_t* Rounded(std::size_t count);
 
+    // The start of rounded_ holds the first `count` values of `from` rounded to BF16. Valid for
+    // the next backend call only: every entry point that can write or allocate memory takes it
+    // first.
+    struct RoundedCopy {
+        const float* from = nullptr;
+        std::size_t count = 0;
+    };
+    RoundedCopy TakeCopy() { return std::exchange(copy_, {}); }
+    // rounded_ with room for size values; sets x to null when copy already holds its first count.
+    std::bfloat16_t* RoundedInput(
+        const float*& x, std::size_t count, std::size_t size, RoundedCopy copy
+    );
+
     Buffer inputs_;
     Buffer selection_;
     Buffer read_tokens_;
@@ -81,6 +95,7 @@ private:
     Handle inputs_copied_;
     Handle decode_graph_;
     Buffer rounded_;
+    RoundedCopy copy_;
     bool tensor_cores_ = false;
 };
 

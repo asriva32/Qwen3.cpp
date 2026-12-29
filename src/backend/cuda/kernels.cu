@@ -889,6 +889,7 @@ __global__ void project_qkv_warp(
     }
 }
 
+template <bool kRound>
 __global__
 void rmsnorm(
     const float * x,
@@ -896,7 +897,8 @@ void rmsnorm(
     float *out,
     float eps,
     int n,
-    int batch_size
+    int batch_size,
+    __nv_bfloat16 *rounded
 ) {
     // n * row is the inner
     int row = blockIdx.x;
@@ -931,7 +933,11 @@ void rmsnorm(
 
     for (int col = tx; col < n; col += blockDim.x) {
         const float weight = to_float(weights[col]);
-        out[offset + col] = x[offset + col] * inv_rms * weight;
+        const float value = x[offset + col] * inv_rms * weight;
+        out[offset + col] = value;
+        if constexpr (kRound) {
+            rounded[offset + col] = to_bfloat(value);
+        }
     }
 }
 
@@ -1721,8 +1727,26 @@ void rmsnorm_gpu(
 ) {
     int threads = 256;
     size_t shared_bytes = threads * sizeof(float);
-    rmsnorm<<<batch_size, threads, shared_bytes>>>(
-        x, reinterpret_cast<const __nv_bfloat16*>(weights), out, eps, n, batch_size);
+    rmsnorm<false><<<batch_size, threads, shared_bytes>>>(
+        x, reinterpret_cast<const __nv_bfloat16*>(weights), out, eps, n, batch_size, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void rmsnorm_bf16_gpu(
+    float *out,
+    std::bfloat16_t *rounded,
+    const float *x,
+    const std::bfloat16_t *weights,
+    float eps,
+    int n,
+    int batch_size
+) {
+    int threads = 256;
+    size_t shared_bytes = threads * sizeof(float);
+    rmsnorm<true><<<batch_size, threads, shared_bytes>>>(
+        x, reinterpret_cast<const __nv_bfloat16*>(weights), out, eps, n, batch_size,
+        reinterpret_cast<__nv_bfloat16*>(rounded)
+    );
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2067,7 +2091,9 @@ void project_qkv_bf16_gpu(
     int m,
     int batch_size
 ) {
-    round_bf16_gpu(rounded, x, static_cast<size_t>(batch_size) * m);
+    if (x != nullptr) {
+        round_bf16_gpu(rounded, x, static_cast<size_t>(batch_size) * m);
+    }
     MatmulTargets targets{};
     const std::bfloat16_t *weights[] = {wq, wk, wv};
     float *outs[] = {q, k, v};
@@ -2111,7 +2137,9 @@ void ffn_add_bf16_gpu(
     int dim,
     int batch_size
 ) {
-    round_bf16_gpu(rounded, x, static_cast<size_t>(batch_size) * dim);
+    if (x != nullptr) {
+        round_bf16_gpu(rounded, x, static_cast<size_t>(batch_size) * dim);
+    }
     const auto count = static_cast<size_t>(batch_size) * hidden_dim;
     std::bfloat16_t *hidden =
         rounded + ffn_bf16_rounded_count(hidden_dim, dim, batch_size) - count;
@@ -2231,7 +2259,8 @@ extern "C" void load_kernels_cuda() {
         project_qkv_warp,
         matvec_add_warp,
         swiglu_warp,
-        rmsnorm,
+        rmsnorm<false>,
+        rmsnorm<true>,
         qk_norm_rope_cache_kernel,
         attention_scores_kernel,
         attention_scores_decode_kernel,

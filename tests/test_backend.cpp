@@ -2,7 +2,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <format>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -535,6 +537,169 @@ void TestDecodeGraph(Backends& backends) {
     }
 }
 
+// Runs one consumer of a BF16 copy into one of two output slots and reads the result.
+struct Consumer {
+    std::string name;
+    std::function<void()> prepare;
+    std::function<std::vector<float>(const float* in, int batch_size, int slot)> run;
+};
+
+using Producer = std::function<void(float* out, int batch_size)>;
+
+template <typename T>
+Buffer UploadTo(Backend& backend, const std::vector<T>& values) {
+    return backend.Upload(values.data(), values.size() * sizeof(T));
+}
+
+std::vector<float> Read(Backend& backend, const Buffer& buffer, size_t count) {
+    std::vector<float> values(count);
+    backend.Synchronize();
+    backend.Download(values.data(), buffer.Data(), count * sizeof(float));
+    return values;
+}
+
+// The consumer must use the BF16 copy left by the producer only as the very next call and only
+// for the same buffer and size; each case must match the consumer rounding out's current values,
+// which it does for a fresh buffer holding them.
+void CheckRoundedCopy(
+    Backend& cuda, const std::string& producer_name, const Producer& produce,
+    const Consumer& consumer, bool recorded = false
+) {
+    constexpr int kRows = 19;
+    constexpr int kFewer = 10;
+    static_assert(kHeads * kHeadDim == kDim);
+    const size_t count = static_cast<size_t>(kRows) * kDim;
+    const auto y = UploadTo(cuda, RandomFloats(count, -1.0f, 1.0f));
+    const auto w = UploadTo(cuda, RandomBfloats(static_cast<size_t>(kDim) * kDim, -0.1f, 0.1f));
+    const auto out = UploadTo(cuda, RandomFloats(count, -2.0f, 2.0f));
+    const auto other = cuda.Allocate(count * sizeof(float));
+    const auto expect = [&](const std::string& which, const std::vector<float>& actual) {
+        const auto fresh = UploadTo(cuda, Read(cuda, out, count));
+        const auto expected = consumer.run(fresh.Get<float>(), kRows, 1);
+        const auto name = producer_name + "->" + consumer.name + " " + which;
+        const bool same = actual.size() == expected.size() &&
+            std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) == 0;
+        std::cout << "backend-err rounded_copy " << name << (same ? " identical" : " differs")
+                  << '\n';
+        if (!same) {
+            std::cout << "FAILED rounded_copy " << name << '\n';
+            ++failures;
+        }
+    };
+
+    consumer.prepare();
+    produce(out.Get<float>(), kRows);
+    expect("next call", consumer.run(out.Get<float>(), kRows, 0));
+
+    consumer.prepare();
+    produce(out.Get<float>(), kRows);
+    cuda.Matmul(out.Get<float>(), y.Get<float>(), w.Get<std::bfloat16_t>(), kDim, kDim, kRows);
+    expect("after overwrite", consumer.run(out.Get<float>(), kRows, 0));
+
+    consumer.prepare();
+    produce(other.Get<float>(), kRows);
+    expect("other buffer", consumer.run(out.Get<float>(), kRows, 0));
+
+    consumer.prepare();
+    produce(other.Get<float>(), kRows);
+    produce(out.Get<float>(), kFewer);
+    expect("fewer rows", consumer.run(out.Get<float>(), kRows, 0));
+    if (!recorded) {
+        return;
+    }
+
+    // A producer recorded into the decode graph has not run when the recording ends.
+    consumer.prepare();
+    produce(other.Get<float>(), kRows);
+    cuda.PrepareDecode([&] { produce(out.Get<float>(), kRows); });
+    expect("recorded", consumer.run(out.Get<float>(), kRows, 0));
+
+    consumer.prepare();
+    produce(other.Get<float>(), kRows);
+    try {
+        cuda.PrepareDecode([&] {
+            produce(out.Get<float>(), kRows);
+            throw std::runtime_error("recording abandoned");
+        });
+    } catch (const std::runtime_error&) {
+    }
+    expect("recording abandoned", consumer.run(out.Get<float>(), kRows, 0));
+}
+
+void TestRoundedCopies(Backends& backends) {
+    Backend& cuda = backends.Cuda();
+    const size_t rows = 19;
+    const size_t count = rows * kDim;
+    const size_t hidden_count = rows * kHiddenDim;
+    const auto random_weights = [&](size_t n, size_t m) {
+        return UploadTo(cuda, RandomBfloats(n * m, -0.1f, 0.1f));
+    };
+
+    const auto x = UploadTo(cuda, RandomFloats(count, -2.0f, 2.0f));
+    const auto norm = UploadTo(cuda, RandomBfloats(kDim, 0.5f, 1.5f));
+    const Producer rmsnorm = [&](float* out, int batch_size) {
+        cuda.RmsNorm(out, x.Get<float>(), norm.Get<std::bfloat16_t>(), kEps, kDim, batch_size);
+    };
+
+    const int q_dim = kHeads * kHeadDim;
+    const int kv_dim = kKvHeads * kHeadDim;
+    const auto wq = random_weights(q_dim, kDim);
+    const auto wk = random_weights(kv_dim, kDim);
+    const auto wv = random_weights(kv_dim, kDim);
+    std::vector<Buffer> qkv;
+    for (int slot = 0; slot < 2; ++slot) {
+        qkv.push_back(cuda.Allocate(rows * q_dim * sizeof(float)));
+        qkv.push_back(cuda.Allocate(rows * kv_dim * sizeof(float)));
+        qkv.push_back(cuda.Allocate(rows * kv_dim * sizeof(float)));
+    }
+    const Consumer project_qkv{
+        "project_qkv", [] {},
+        [&](const float* in, int batch_size, int slot) {
+            const auto* out = &qkv[3 * static_cast<size_t>(slot)];
+            cuda.ProjectQkv(
+                out[0].Get<float>(), out[1].Get<float>(), out[2].Get<float>(), in,
+                wq.Get<std::bfloat16_t>(), wk.Get<std::bfloat16_t>(),
+                wv.Get<std::bfloat16_t>(), q_dim, kv_dim, kDim, batch_size
+            );
+            auto values = Read(cuda, out[0], rows * q_dim);
+            for (const auto* buffer : {&out[1], &out[2]}) {
+                const auto more = Read(cuda, *buffer, rows * kv_dim);
+                values.insert(values.end(), more.begin(), more.end());
+            }
+            return values;
+        }
+    };
+
+    const auto base = RandomFloats(count, -2.0f, 2.0f);
+    std::vector<Buffer> sums(2);
+    const auto scratch = cuda.Allocate(count * sizeof(float));
+    const auto prepare_sums = [&] {
+        for (auto& sum : sums) {
+            sum = UploadTo(cuda, base);
+        }
+    };
+    const auto w1 = random_weights(kHiddenDim, kDim);
+    const auto w2 = random_weights(kDim, kHiddenDim);
+    const auto w3 = random_weights(kHiddenDim, kDim);
+    const auto lin1 = cuda.Allocate(hidden_count * sizeof(float));
+    const auto lin2 = cuda.Allocate(hidden_count * sizeof(float));
+    const Consumer feed_forward{
+        "feed_forward", prepare_sums,
+        [&](const float* in, int batch_size, int slot) {
+            const auto& sum = sums[static_cast<size_t>(slot)];
+            cuda.FeedForward(
+                sum.Get<float>(), scratch.Get<float>(), lin1.Get<float>(), lin2.Get<float>(), in,
+                w1.Get<std::bfloat16_t>(), w2.Get<std::bfloat16_t>(), w3.Get<std::bfloat16_t>(),
+                kHiddenDim, kDim, batch_size
+            );
+            return Read(cuda, sum, count);
+        }
+    };
+
+    CheckRoundedCopy(cuda, "rmsnorm", rmsnorm, project_qkv, true);
+    CheckRoundedCopy(cuda, "rmsnorm", rmsnorm, feed_forward, true);
+}
+
 void RunAll() {
     Backends backends;
 #if QWEN3_HAS_CUDA
@@ -563,6 +728,7 @@ void RunAll() {
     TestSelectToken(backends, 97, true);
     TestSelectedTokenIsNextInput(backends);
     TestDecodeGraph(backends);
+    TestRoundedCopies(backends);
 }
 
 }  // namespace

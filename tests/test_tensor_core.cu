@@ -174,6 +174,23 @@ void ExpectBits(
     }
 }
 
+void ExpectSameFloats(
+    const std::string& name, const std::vector<float>& actual, const std::vector<float>& expected
+) {
+    if (actual.size() != expected.size()) {
+        throw std::runtime_error(
+            std::format("{}: {} values, expected {}", name, actual.size(), expected.size())
+        );
+    }
+    for (size_t i = 0; i < expected.size(); ++i) {
+        if (std::bit_cast<std::uint32_t>(actual[i]) != std::bit_cast<std::uint32_t>(expected[i])) {
+            throw std::runtime_error(
+                std::format("{}: index {} expected {} got {}", name, i, expected[i], actual[i])
+            );
+        }
+    }
+}
+
 void CheckRound() {
     auto values = Floats(4099, 20, 3.0f);
     for (const std::uint32_t bits :
@@ -219,18 +236,11 @@ void CheckMatmulPaths(int n, int m, int batch_size, int prefix) {
     matmul_bf16_gpu(slow.get(), AsBf16(unaligned) + 1, w.get(), n, m, batch_size);
     const auto expected = full.Read();
     const auto name = std::format("matmul paths {}x{} batch {}", n, m, batch_size);
-    const auto compare = [&](const std::string& label, const std::vector<float>& actual) {
-        for (size_t i = 0; i < actual.size(); ++i) {
-            if (std::bit_cast<std::uint32_t>(actual[i]) !=
-                std::bit_cast<std::uint32_t>(expected[i])) {
-                throw std::runtime_error(std::format(
-                    "{} {}: index {} expected {} got {}", name, label, i, expected[i], actual[i]
-                ));
-            }
-        }
-    };
-    compare("prefix", part.Read());
-    compare("unaligned", slow.Read());
+    ExpectSameFloats(
+        name + " prefix", part.Read(),
+        std::vector<float>(expected.begin(), expected.begin() + static_cast<size_t>(prefix) * n)
+    );
+    ExpectSameFloats(name + " unaligned", slow.Read(), expected);
     ++cases;
 }
 
@@ -254,6 +264,15 @@ void CheckProjectQkv(int q_dim, int kv_dim, int m, int batch_size) {
     ExpectNear(name + " q", q.Read(), Reference(values, wq.values(), q_dim, m, batch_size));
     ExpectNear(name + " k", k.Read(), Reference(values, wk.values(), kv_dim, m, batch_size));
     ExpectNear(name + " v", v.Read(), Reference(values, wv.values(), kv_dim, m, batch_size));
+
+    const DeviceBuffer<float> q2(rows * q_dim), k2(rows * kv_dim), v2(rows * kv_dim);
+    project_qkv_bf16_gpu(
+        q2.get(), k2.get(), v2.get(), AsBf16(rounded), nullptr, wq.get(), wk.get(), wv.get(),
+        q_dim, kv_dim, m, batch_size
+    );
+    ExpectSameFloats(name + " q from the rounded input", q2.Read(), q.Read());
+    ExpectSameFloats(name + " k from the rounded input", k2.Read(), k.Read());
+    ExpectSameFloats(name + " v from the rounded input", v2.Read(), v.Read());
     ++cases;
 }
 
@@ -330,6 +349,28 @@ void CheckFeedForward(int hidden_dim, int dim, int batch_size) {
         name, out.Read(),
         Reference(FromBits(hidden), w2.values(), dim, hidden_dim, batch_size, &residual)
     );
+
+    const DeviceBuffer<float> out2(residual);
+    ffn_add_bf16_gpu(
+        out2.get(), AsBf16(rounded), scratch.get(), scratch.get() + rows * hidden_dim, nullptr,
+        w1.get(), w2.get(), w3.get(), hidden_dim, dim, batch_size
+    );
+    ExpectSameFloats(name + " from the rounded input", out2.Read(), out.Read());
+    ++cases;
+}
+
+void CheckRmsNorm(int dim, int batch_size) {
+    const auto rows = static_cast<size_t>(batch_size);
+    const DeviceBuffer<float> x(Floats(rows * dim, 13, 3.0f));
+    const DeviceBuffer<std::uint16_t> weight(RoundAll(Floats(dim, 14, 2.0f)));
+    const DeviceBuffer<float> expected(rows * dim), out(rows * dim);
+    const DeviceBuffer<std::uint16_t> rounded(rows * dim);
+    rmsnorm_gpu(expected.get(), x.get(), AsBf16(weight), 1e-6f, dim, batch_size);
+    rmsnorm_bf16_gpu(out.get(), AsBf16(rounded), x.get(), AsBf16(weight), 1e-6f, dim, batch_size);
+    const auto name = std::format("rmsnorm {} batch {}", dim, batch_size);
+    const auto values = expected.Read();
+    ExpectSameFloats(name, out.Read(), values);
+    ExpectBits(name + " rounded", rounded.Read(), RoundAll(values));
     ++cases;
 }
 
@@ -504,6 +545,10 @@ int main() {
             return 0;
         }
         CheckRound();
+        for (const int batch_size : {2, 17, 129}) {
+            CheckRmsNorm(40, batch_size);
+            CheckRmsNorm(1024, batch_size);
+        }
         for (const int batch_size : {2, 17, 32, 33, 63, 64, 65, 96, 97, 127, 128, 129, 511, 512, 513, 1025}) {
             CheckProjectQkv(36, 12, 40, batch_size);
             CheckProjectQkv(13, 5, 97, batch_size);

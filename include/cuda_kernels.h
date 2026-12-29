@@ -29,6 +29,7 @@ extern "C" void launch_graph_cuda(void* exec);
 extern "C" void destroy_graph_cuda(void* exec);
 
 void  rmsnorm_gpu(float *out, const float *x, const std::bfloat16_t *weights, float eps, int n, int batch_size = 1);
+void  rmsnorm_bf16_gpu(float *out, std::bfloat16_t *rounded, const float *x, const std::bfloat16_t *weights, float eps, int n, int batch_size);
 void  matmul_gpu(float *out, const float *x, const std::bfloat16_t *y, int n, int m, int batch_size = 1);
 void  matmul_add_gpu(float *out, float *scratch, const float *x, const std::bfloat16_t *weights, int n, int m, int batch_size = 1);
 void  project_qkv_gpu(float *q, float *k, float *v, const float *x, const std::bfloat16_t *wq, const std::bfloat16_t *wk, const std::bfloat16_t *wv, int q_dim, int kv_dim, int m, int batch_size = 1);
@@ -43,6 +44,7 @@ void  round_bf16_gpu(std::bfloat16_t *out, const float *x, size_t count);
 // BF16 prompt matmuls of at most this many tokens use 32x32 WMMA tiles, longer ones 64x128 tiles.
 constexpr int kMatmulSwitch = 96;
 void  matmul_bf16_gpu(float *out, const std::bfloat16_t *x, const std::bfloat16_t *weights, int n, int m, int batch_size, bool accumulate = false);
+// With x null, project_qkv_bf16_gpu and ffn_add_bf16_gpu take their input already rounded.
 void  project_qkv_bf16_gpu(float *q, float *k, float *v, std::bfloat16_t *rounded, const float *x, const std::bfloat16_t *wq, const std::bfloat16_t *wk, const std::bfloat16_t *wv, int q_dim, int kv_dim, int m, int batch_size);
 void  matmul_add_bf16_gpu(float *out, std::bfloat16_t *rounded, const float *x, const std::bfloat16_t *weights, int n, int m, int batch_size);
 // rounded holds ffn_bf16_rounded_count elements: the rounded input, then silu(gate) * up.
