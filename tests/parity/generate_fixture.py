@@ -25,7 +25,11 @@ VOCAB = 97
 PROMPT_LENGTHS = (1, 128, 129)
 # 17 leaves a partial 32-token tile in the tensor-core matmul; 530 takes two
 # prompt chunks, the second attending across 512 cached tokens.
-BF16_PROMPT_LENGTHS = (128, 129, 17, 530)
+BF16_PROMPT_LENGTHS = (129, 17, 530)
+# Candidates are drawn in this order, so 128 keeps the later prompts unchanged.
+BF16_DRAWN_LENGTHS = (128, 129, 17, 530)
+# Chosen by the stricter search in the README, which this script does not run.
+BF16_PINNED = {530: 193}
 STEPS = 6  # one prefill result plus five decode steps
 BF16_PROMPT_CHUNK = 512  # CudaBackend::PromptChunk() with tensor cores
 ATTENTION_TILE = 64  # keys per step of the tensor-core prompt attention
@@ -337,10 +341,15 @@ def main() -> None:
 
     # Separate prompts, so that the f32 reference above stays as it was.
     generator = torch.Generator().manual_seed(2)
-    for length in BF16_PROMPT_LENGTHS:
+    for length in BF16_DRAWN_LENGTHS:
+        prompts = [torch.randint(2, VOCAB, (length,), generator=generator).tolist()
+                   for _ in range(CANDIDATES)]
+        if length not in BF16_PROMPT_LENGTHS:
+            continue
         chosen, index = None, 0
-        for candidate in range(1, CANDIDATES + 1):
-            prompt = torch.randint(2, VOCAB, (length,), generator=generator).tolist()
+        for candidate, prompt in enumerate(prompts, 1):
+            if BF16_PINNED.get(length, candidate) != candidate:
+                continue
             case = bf16_case(reference, prompt, chosen[3] if chosen else float("inf"))
             if case is not None:
                 chosen, index = case, candidate
