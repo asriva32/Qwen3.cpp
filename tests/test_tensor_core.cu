@@ -492,6 +492,9 @@ int main() {
         CheckPromptAttention(40, 6, 3, 130, 5);
         CheckPromptAttention(16, 4, 2, 20, 7);
         CheckPromptAttention(12, 4, 2, 9, 129);
+        for (const int batch_size : {127, 128, 129}) {
+            CheckPromptAttention(12, 4, 2, 0, batch_size);
+        }
         CheckProjectQkv(4096, 1024, 2560, 2);
         CheckMatmulAdd(2560, 4096, 2);
         CheckFeedForward(9728, 2560, 2);
