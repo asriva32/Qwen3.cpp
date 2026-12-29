@@ -174,6 +174,23 @@ void ExpectBits(
     }
 }
 
+void ExpectSameFloats(
+    const std::string& name, const std::vector<float>& actual, const std::vector<float>& expected
+) {
+    if (actual.size() != expected.size()) {
+        throw std::runtime_error(
+            std::format("{}: {} values, expected {}", name, actual.size(), expected.size())
+        );
+    }
+    for (size_t i = 0; i < expected.size(); ++i) {
+        if (std::bit_cast<std::uint32_t>(actual[i]) != std::bit_cast<std::uint32_t>(expected[i])) {
+            throw std::runtime_error(
+                std::format("{}: index {} expected {} got {}", name, i, expected[i], actual[i])
+            );
+        }
+    }
+}
+
 void CheckRound() {
     auto values = Floats(4099, 20, 3.0f);
     for (const std::uint32_t bits :
@@ -204,6 +221,29 @@ void CheckMatmul(int n, int m, int batch_size, int offset) {
     ++cases;
 }
 
+// Each output must not depend on the batch size, and so on the kernel it selects, or on whether
+// the input rows allow 16-byte loads.
+void CheckMatmulPaths(int n, int m, int batch_size, int prefix) {
+    const auto rows = static_cast<size_t>(batch_size);
+    const auto rounded = RoundAll(Floats(rows * m, 23));
+    std::vector<std::uint16_t> shifted(1);
+    shifted.insert(shifted.end(), rounded.begin(), rounded.end());
+    const DeviceBuffer<std::uint16_t> aligned(rounded), unaligned(shifted);
+    const Weights w(n, m, 24);
+    const DeviceBuffer<float> full(rows * n), part(static_cast<size_t>(prefix) * n), slow(rows * n);
+    matmul_bf16_gpu(full.get(), AsBf16(aligned), w.get(), n, m, batch_size);
+    matmul_bf16_gpu(part.get(), AsBf16(aligned), w.get(), n, m, prefix);
+    matmul_bf16_gpu(slow.get(), AsBf16(unaligned) + 1, w.get(), n, m, batch_size);
+    const auto expected = full.Read();
+    const auto name = std::format("matmul paths {}x{} batch {}", n, m, batch_size);
+    ExpectSameFloats(
+        name + " prefix", part.Read(),
+        std::vector<float>(expected.begin(), expected.begin() + static_cast<size_t>(prefix) * n)
+    );
+    ExpectSameFloats(name + " unaligned", slow.Read(), expected);
+    ++cases;
+}
+
 void CheckProjectQkv(int q_dim, int kv_dim, int m, int batch_size) {
     const auto rows = static_cast<size_t>(batch_size);
     const auto input = Floats(rows * m, 1);
@@ -224,6 +264,15 @@ void CheckProjectQkv(int q_dim, int kv_dim, int m, int batch_size) {
     ExpectNear(name + " q", q.Read(), Reference(values, wq.values(), q_dim, m, batch_size));
     ExpectNear(name + " k", k.Read(), Reference(values, wk.values(), kv_dim, m, batch_size));
     ExpectNear(name + " v", v.Read(), Reference(values, wv.values(), kv_dim, m, batch_size));
+
+    const DeviceBuffer<float> q2(rows * q_dim), k2(rows * kv_dim), v2(rows * kv_dim);
+    project_qkv_bf16_gpu(
+        q2.get(), k2.get(), v2.get(), AsBf16(rounded), nullptr, wq.get(), wk.get(), wv.get(),
+        q_dim, kv_dim, m, batch_size
+    );
+    ExpectSameFloats(name + " q from the rounded input", q2.Read(), q.Read());
+    ExpectSameFloats(name + " k from the rounded input", k2.Read(), k.Read());
+    ExpectSameFloats(name + " v from the rounded input", v2.Read(), v.Read());
     ++cases;
 }
 
@@ -239,7 +288,12 @@ void CheckMatmulAdd(int n, int m, int batch_size) {
     const auto name = std::format("matmul_add {}x{} batch {}", n, m, batch_size);
     const auto bits = RoundAll(input);
     ExpectBits(name + " rounded input", rounded.Read(), bits);
-    ExpectNear(name, out.Read(), Reference(FromBits(bits), w.values(), n, m, batch_size, &residual));
+    const auto result = out.Read();
+    ExpectNear(name, result, Reference(FromBits(bits), w.values(), n, m, batch_size, &residual));
+
+    const DeviceBuffer<float> out2(residual);
+    matmul_add_bf16_gpu(out2.get(), AsBf16(rounded), nullptr, w.get(), n, m, batch_size);
+    ExpectSameFloats(name + " from the rounded input", out2.Read(), result);
     ++cases;
 }
 
@@ -254,14 +308,26 @@ void CheckFeedForward(int hidden_dim, int dim, int batch_size) {
     const Weights w2(dim, hidden_dim, 11);
     const Weights w3(hidden_dim, dim, 12);
     const DeviceBuffer<float> out(residual);
-    const DeviceBuffer<float> lin1(rows * hidden_dim), lin2(rows * hidden_dim);
-    const DeviceBuffer<std::uint16_t> rounded(rows * std::max(dim, hidden_dim));
+    const auto count = ffn_bf16_rounded_count(hidden_dim, dim, batch_size);
+    const DeviceBuffer<std::uint16_t> rounded(count);
+    const DeviceBuffer<float> scratch(2 * rows * hidden_dim);
     ffn_add_bf16_gpu(
-        out.get(), AsBf16(rounded), lin1.get(), lin2.get(), x.get(), w1.get(), w2.get(), w3.get(),
-        hidden_dim, dim, batch_size
+        out.get(), AsBf16(rounded), scratch.get(), scratch.get() + rows * hidden_dim, x.get(),
+        w1.get(), w2.get(), w3.get(), hidden_dim, dim, batch_size
     );
     const auto name = std::format("feed_forward {}x{} batch {}", hidden_dim, dim, batch_size);
-    const auto inputs = FromBits(RoundAll(input));
+    const auto bits = RoundAll(input);
+    const auto all = rounded.Read();
+    ExpectBits(
+        name + " rounded input", std::vector<std::uint16_t>(all.begin(), all.begin() + rows * dim),
+        bits
+    );
+    // Both feed-forward paths sum gate and up in the same order as the plain matmul.
+    const DeviceBuffer<std::uint16_t> inputs_bits(bits);
+    const DeviceBuffer<float> lin1(rows * hidden_dim), lin2(rows * hidden_dim);
+    matmul_bf16_gpu(lin1.get(), AsBf16(inputs_bits), w1.get(), hidden_dim, dim, batch_size);
+    matmul_bf16_gpu(lin2.get(), AsBf16(inputs_bits), w3.get(), hidden_dim, dim, batch_size);
+    const auto inputs = FromBits(bits);
     const auto gate = lin1.Read();
     const auto up = lin2.Read();
     ExpectNear(name + " gate", gate, Reference(inputs, w1.values(), hidden_dim, dim, batch_size));
@@ -269,7 +335,7 @@ void CheckFeedForward(int hidden_dim, int dim, int batch_size) {
 
     // The GPU's expf may differ from the host's in the last bit, which can move the BF16
     // rounding by one step; anything further is a bug.
-    const auto hidden = rounded.Read(rows * hidden_dim);
+    const std::vector<std::uint16_t> hidden(all.end() - rows * hidden_dim, all.end());
     for (size_t i = 0; i < hidden.size(); ++i) {
         const float value = gate[i] / (1.0f + std::exp(-gate[i])) * up[i];
         const auto expected = RoundBits(value);
@@ -288,6 +354,28 @@ void CheckFeedForward(int hidden_dim, int dim, int batch_size) {
         name, out.Read(),
         Reference(FromBits(hidden), w2.values(), dim, hidden_dim, batch_size, &residual)
     );
+
+    const DeviceBuffer<float> out2(residual);
+    ffn_add_bf16_gpu(
+        out2.get(), AsBf16(rounded), scratch.get(), scratch.get() + rows * hidden_dim, nullptr,
+        w1.get(), w2.get(), w3.get(), hidden_dim, dim, batch_size
+    );
+    ExpectSameFloats(name + " from the rounded input", out2.Read(), out.Read());
+    ++cases;
+}
+
+void CheckRmsNorm(int dim, int batch_size) {
+    const auto rows = static_cast<size_t>(batch_size);
+    const DeviceBuffer<float> x(Floats(rows * dim, 13, 3.0f));
+    const DeviceBuffer<std::uint16_t> weight(RoundAll(Floats(dim, 14, 2.0f)));
+    const DeviceBuffer<float> expected(rows * dim), out(rows * dim);
+    const DeviceBuffer<std::uint16_t> rounded(rows * dim);
+    rmsnorm_gpu(expected.get(), x.get(), AsBf16(weight), 1e-6f, dim, batch_size);
+    rmsnorm_bf16_gpu(out.get(), AsBf16(rounded), x.get(), AsBf16(weight), 1e-6f, dim, batch_size);
+    const auto name = std::format("rmsnorm {} batch {}", dim, batch_size);
+    const auto values = expected.Read();
+    ExpectSameFloats(name, out.Read(), values);
+    ExpectBits(name + " rounded", rounded.Read(), RoundAll(values));
     ++cases;
 }
 
@@ -321,10 +409,16 @@ void CheckPromptAttention(
     const DeviceBuffer<std::int32_t> start(std::vector<std::int32_t>{pos});
     const DeviceBuffer<float> out(static_cast<size_t>(batch_size) * q_dim);
     attn_prompt_bf16_gpu(
-        out.get(), q.get(), AsBf16(k), AsBf16(v), head_dim, n_heads, n_kv_heads, start.get(),
-        batch_size
+        out.get(), nullptr, q.get(), AsBf16(k), AsBf16(v), head_dim, n_heads, n_kv_heads,
+        start.get(), batch_size
     );
     const auto actual = out.Read();
+    const DeviceBuffer<float> out2(static_cast<size_t>(batch_size) * q_dim);
+    const DeviceBuffer<std::uint16_t> rounded(static_cast<size_t>(batch_size) * q_dim);
+    attn_prompt_bf16_gpu(
+        out2.get(), AsBf16(rounded), q.get(), AsBf16(k), AsBf16(v), head_dim, n_heads,
+        n_kv_heads, start.get(), batch_size
+    );
     const auto keys = FromBits(key_bits);
     const auto values = FromBits(value_bits);
     const auto rounded_query = FromBits(RoundAll(query));
@@ -333,6 +427,8 @@ void CheckPromptAttention(
         "prompt attention head_dim {}, {} heads, {} kv heads, pos {}, batch {}", head_dim,
         n_heads, n_kv_heads, pos, batch_size
     );
+    ExpectSameFloats(name + " with a rounded copy", out2.Read(), actual);
+    ExpectBits(name + " rounded copy", rounded.Read(), RoundAll(actual));
 
     double error = 0.0;
     std::vector<double> scores(kTile), output(head_dim), slack(head_dim);
@@ -462,7 +558,11 @@ int main() {
             return 0;
         }
         CheckRound();
-        for (const int batch_size : {2, 17, 32, 33, 63, 64, 65, 127, 128, 129, 511, 512, 513, 1025}) {
+        for (const int batch_size : {2, 17, 129}) {
+            CheckRmsNorm(40, batch_size);
+            CheckRmsNorm(1024, batch_size);
+        }
+        for (const int batch_size : {2, 17, 32, 33, 63, 64, 65, 96, 97, 127, 128, 129, 511, 512, 513, 1025}) {
             CheckProjectQkv(36, 12, 40, batch_size);
             CheckProjectQkv(13, 5, 97, batch_size);
             CheckProjectQkv(256, 64, 1024, batch_size);
@@ -474,6 +574,14 @@ int main() {
             CheckFeedForward(1536, 128, batch_size);
             CheckMatmul(33, 40, batch_size, 1);
         }
+        for (const int batch_size : {kMatmulSwitch, kMatmulSwitch + 1}) {
+            CheckMatmul(200, 1024, batch_size, 0);
+            CheckFeedForward(1536, 128, batch_size);
+        }
+        CheckMatmulPaths(200, 1024, kMatmulSwitch + 1, kMatmulSwitch);
+        CheckMatmulPaths(1024, 3072, kMatmulSwitch + 1, kMatmulSwitch);
+        CheckMatmulPaths(200, 1024, 129, 17);
+        CheckMatmulPaths(1024, 3072, 316, 33);
         for (const int batch_size : {17, 128}) {
             CheckProjectQkv(2048, 1024, 1024, batch_size);
             CheckMatmulAdd(1024, 2048, batch_size);

@@ -38,14 +38,17 @@ CudaBackend::CudaBackend()
 }
 
 auto CudaBackend::Allocate(std::size_t size) -> Buffer {
+    TakeCopy();
     return Buffer(allocate_cuda_zeroed(size), size, free_cuda);
 }
 
 auto CudaBackend::Upload(const void* host, std::size_t size) -> Buffer {
+    TakeCopy();
     return Buffer(upload_cuda(host, size), size, free_cuda);
 }
 
 auto CudaBackend::Download(void* host, const void* device, std::size_t size) -> void {
+    TakeCopy();
     download_cuda(host, device, size);
 }
 
@@ -66,6 +69,7 @@ auto CudaBackend::PromptAttention(int head_dim) const -> bool {
 }
 
 auto CudaBackend::SetInputs(std::span<const std::int32_t> tokens, int pos) -> void {
+    TakeCopy();
     CheckInputCount(tokens.size(), PromptChunk());
     wait_event_cuda(inputs_copied_.get());
     auto* staged = staged_inputs_.Get<std::int32_t>();
@@ -78,6 +82,7 @@ auto CudaBackend::SetInputs(std::span<const std::int32_t> tokens, int pos) -> vo
 }
 
 auto CudaBackend::PrepareDecode(std::function<void()> operations) -> void {
+    TakeCopy();
     decode_graph_.reset();
     recorded_selections_ = 0;
     begin_capture_cuda();
@@ -85,15 +90,18 @@ auto CudaBackend::PrepareDecode(std::function<void()> operations) -> void {
     try {
         operations();
     } catch (...) {
+        TakeCopy();
         recording_ = false;
         abort_capture_cuda();
         throw;
     }
+    TakeCopy();
     recording_ = false;
     decode_graph_.reset(end_capture_cuda());
 }
 
 auto CudaBackend::RunDecode() -> void {
+    TakeCopy();
     if (!decode_graph_) {
         throw std::logic_error("RunDecode needs PrepareDecode first");
     }
@@ -109,6 +117,7 @@ auto CudaBackend::RunDecode() -> void {
 auto CudaBackend::Embedding(
     float* out, const std::bfloat16_t* table, int dim, int batch_size
 ) -> void {
+    TakeCopy();
     embedding_gpu(out, table, inputs_.Get<std::int32_t>() + 2, dim, batch_size);
 }
 
@@ -116,6 +125,13 @@ auto CudaBackend::RmsNorm(
     float* out, const float* x, const std::bfloat16_t* weight,
     float eps, int dim, int batch_size
 ) -> void {
+    TakeCopy();
+    if (batch_size > 1 && tensor_cores_) {
+        const auto count = static_cast<std::size_t>(batch_size) * dim;
+        rmsnorm_bf16_gpu(out, Rounded(count), x, weight, eps, dim, batch_size);
+        copy_ = {out, count};
+        return;
+    }
     rmsnorm_gpu(out, x, weight, eps, dim, batch_size);
 }
 
@@ -123,6 +139,7 @@ auto CudaBackend::Matmul(
     float* out, const float* x, const std::bfloat16_t* weight,
     int n, int m, int batch_size
 ) -> void {
+    TakeCopy();
     matmul_gpu(out, x, weight, n, m, batch_size);
 }
 
@@ -130,8 +147,11 @@ auto CudaBackend::MatmulAdd(
     float* x, float* scratch, const float* in, const std::bfloat16_t* weight,
     int n, int m, int batch_size
 ) -> void {
+    const auto copy = TakeCopy();
     if (batch_size > 1 && tensor_cores_) {
-        matmul_add_bf16_gpu(x, Rounded(batch_size, m), in, weight, n, m, batch_size);
+        const auto count = static_cast<std::size_t>(batch_size) * m;
+        auto* rounded = RoundedInput(in, count, count, copy);
+        matmul_add_bf16_gpu(x, rounded, in, weight, n, m, batch_size);
         return;
     }
     matmul_add_gpu(x, scratch, in, weight, n, m, batch_size);
@@ -142,10 +162,11 @@ auto CudaBackend::ProjectQkv(
     const std::bfloat16_t* wq, const std::bfloat16_t* wk, const std::bfloat16_t* wv,
     int q_dim, int kv_dim, int m, int batch_size
 ) -> void {
+    const auto copy = TakeCopy();
     if (batch_size > 1 && tensor_cores_) {
-        project_qkv_bf16_gpu(
-            q, k, v, Rounded(batch_size, m), x, wq, wk, wv, q_dim, kv_dim, m, batch_size
-        );
+        const auto count = static_cast<std::size_t>(batch_size) * m;
+        auto* rounded = RoundedInput(x, count, count, copy);
+        project_qkv_bf16_gpu(q, k, v, rounded, x, wq, wk, wv, q_dim, kv_dim, m, batch_size);
         return;
     }
     project_qkv_gpu(q, k, v, x, wq, wk, wv, q_dim, kv_dim, m, batch_size);
@@ -158,6 +179,7 @@ auto CudaBackend::QkNormRopeAndUpdateCache(
     int n_heads, int n_kv_heads, int head_dim,
     float eps, float theta, int rotary_dim, int batch_size
 ) -> void {
+    TakeCopy();
     qk_norm_rope_and_update_cache(
         q, k, v, cache_k, cache_v, q_norm, k_norm,
         n_heads, n_kv_heads, head_dim, inputs_.Get<std::int32_t>(),
@@ -171,11 +193,14 @@ auto CudaBackend::Attention(
     int head_dim, int n_heads, int n_kv_heads,
     int max_seq_len, int batch_size
 ) -> void {
+    TakeCopy();
     if (batch_size > 1 && PromptAttention(head_dim)) {
+        const auto count = static_cast<std::size_t>(batch_size) * n_heads * head_dim;
         attn_prompt_bf16_gpu(
-            out, q, cache_k, cache_v, head_dim, n_heads, n_kv_heads, inputs_.Get<std::int32_t>(),
-            batch_size
+            out, Rounded(count), q, cache_k, cache_v, head_dim, n_heads, n_kv_heads,
+            inputs_.Get<std::int32_t>(), batch_size
         );
+        copy_ = {out, count};
         return;
     }
     attn_gpu(
@@ -189,18 +214,20 @@ auto CudaBackend::FeedForward(
     const std::bfloat16_t* w1, const std::bfloat16_t* w2, const std::bfloat16_t* w3,
     int hidden_dim, int dim, int batch_size
 ) -> void {
+    const auto copy = TakeCopy();
     if (batch_size > 1 && tensor_cores_) {
-        ffn_add_bf16_gpu(
-            x, Rounded(batch_size, std::max(dim, hidden_dim)), lin1, lin2, in, w1, w2, w3,
-            hidden_dim, dim, batch_size
+        auto* rounded = RoundedInput(
+            in, static_cast<std::size_t>(batch_size) * dim,
+            ffn_bf16_rounded_count(hidden_dim, dim, batch_size), copy
         );
+        ffn_add_bf16_gpu(x, rounded, lin1, lin2, in, w1, w2, w3, hidden_dim, dim, batch_size);
         return;
     }
     ffn_add_gpu(x, scratch, lin1, lin2, in, w1, w2, w3, hidden_dim, dim, batch_size);
 }
 
-auto CudaBackend::Rounded(int rows, int columns) -> std::bfloat16_t* {
-    const auto size = static_cast<std::size_t>(rows) * columns * sizeof(std::bfloat16_t);
+auto CudaBackend::Rounded(std::size_t count) -> std::bfloat16_t* {
+    const auto size = count * sizeof(std::bfloat16_t);
     if (rounded_.Size() < size) {
         synchronize_cuda();
         rounded_ = Allocate(size);
@@ -208,7 +235,18 @@ auto CudaBackend::Rounded(int rows, int columns) -> std::bfloat16_t* {
     return rounded_.Get<std::bfloat16_t>();
 }
 
+auto CudaBackend::RoundedInput(
+    const float*& x, std::size_t count, std::size_t size, RoundedCopy copy
+) -> std::bfloat16_t* {
+    const bool kept = rounded_.Size() >= size * sizeof(std::bfloat16_t);
+    if (kept && copy.from == x && copy.count == count) {
+        x = nullptr;
+    }
+    return Rounded(size);
+}
+
 auto CudaBackend::SelectToken(const float* logits, int count) -> void {
+    TakeCopy();
     if (selected_ - read_ >= kTokenRing) {
         throw std::logic_error("Too many selected tokens are unread");
     }
