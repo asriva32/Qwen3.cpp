@@ -40,6 +40,8 @@ inline constexpr int kPromptAttentionMaxHeadDim = 128;
 void  attn_prompt_bf16_gpu(float *out, const float *q, const std::bfloat16_t *k, const std::bfloat16_t *v, int head_dim, int n_heads, int n_kv_heads, const std::int32_t *start, int batch_size);
 bool  bf16_matmul_cuda();
 void  round_bf16_gpu(std::bfloat16_t *out, const float *x, size_t count);
+// BF16 prompt matmuls of at most this many tokens use 32x32 WMMA tiles, longer ones 64x128 tiles.
+constexpr int kMatmulSwitch = 96;
 void  matmul_bf16_gpu(float *out, const std::bfloat16_t *x, const std::bfloat16_t *weights, int n, int m, int batch_size, bool accumulate = false);
 void  project_qkv_bf16_gpu(float *q, float *k, float *v, std::bfloat16_t *rounded, const float *x, const std::bfloat16_t *wq, const std::bfloat16_t *wk, const std::bfloat16_t *wv, int q_dim, int kv_dim, int m, int batch_size);
 void  matmul_add_bf16_gpu(float *out, std::bfloat16_t *rounded, const float *x, const std::bfloat16_t *weights, int n, int m, int batch_size);

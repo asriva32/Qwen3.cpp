@@ -204,6 +204,36 @@ void CheckMatmul(int n, int m, int batch_size, int offset) {
     ++cases;
 }
 
+// Each output must not depend on the batch size, and so on the kernel it selects, or on whether
+// the input rows allow 16-byte loads.
+void CheckMatmulPaths(int n, int m, int batch_size, int prefix) {
+    const auto rows = static_cast<size_t>(batch_size);
+    const auto rounded = RoundAll(Floats(rows * m, 23));
+    std::vector<std::uint16_t> shifted(1);
+    shifted.insert(shifted.end(), rounded.begin(), rounded.end());
+    const DeviceBuffer<std::uint16_t> aligned(rounded), unaligned(shifted);
+    const Weights w(n, m, 24);
+    const DeviceBuffer<float> full(rows * n), part(static_cast<size_t>(prefix) * n), slow(rows * n);
+    matmul_bf16_gpu(full.get(), AsBf16(aligned), w.get(), n, m, batch_size);
+    matmul_bf16_gpu(part.get(), AsBf16(aligned), w.get(), n, m, prefix);
+    matmul_bf16_gpu(slow.get(), AsBf16(unaligned) + 1, w.get(), n, m, batch_size);
+    const auto expected = full.Read();
+    const auto name = std::format("matmul paths {}x{} batch {}", n, m, batch_size);
+    const auto compare = [&](const std::string& label, const std::vector<float>& actual) {
+        for (size_t i = 0; i < actual.size(); ++i) {
+            if (std::bit_cast<std::uint32_t>(actual[i]) !=
+                std::bit_cast<std::uint32_t>(expected[i])) {
+                throw std::runtime_error(std::format(
+                    "{} {}: index {} expected {} got {}", name, label, i, expected[i], actual[i]
+                ));
+            }
+        }
+    };
+    compare("prefix", part.Read());
+    compare("unaligned", slow.Read());
+    ++cases;
+}
+
 void CheckProjectQkv(int q_dim, int kv_dim, int m, int batch_size) {
     const auto rows = static_cast<size_t>(batch_size);
     const auto input = Floats(rows * m, 1);
@@ -462,7 +492,7 @@ int main() {
             return 0;
         }
         CheckRound();
-        for (const int batch_size : {2, 17, 32, 33, 63, 64, 65, 127, 128, 129, 511, 512, 513, 1025}) {
+        for (const int batch_size : {2, 17, 32, 33, 63, 64, 65, 96, 97, 127, 128, 129, 511, 512, 513, 1025}) {
             CheckProjectQkv(36, 12, 40, batch_size);
             CheckProjectQkv(13, 5, 97, batch_size);
             CheckProjectQkv(256, 64, 1024, batch_size);
@@ -474,6 +504,13 @@ int main() {
             CheckFeedForward(1536, 128, batch_size);
             CheckMatmul(33, 40, batch_size, 1);
         }
+        for (const int batch_size : {kMatmulSwitch, kMatmulSwitch + 1}) {
+            CheckMatmul(200, 1024, batch_size, 0);
+        }
+        CheckMatmulPaths(200, 1024, kMatmulSwitch + 1, kMatmulSwitch);
+        CheckMatmulPaths(1024, 3072, kMatmulSwitch + 1, kMatmulSwitch);
+        CheckMatmulPaths(200, 1024, 129, 17);
+        CheckMatmulPaths(1024, 3072, 316, 33);
         for (const int batch_size : {17, 128}) {
             CheckProjectQkv(2048, 1024, 1024, batch_size);
             CheckMatmulAdd(1024, 2048, batch_size);
