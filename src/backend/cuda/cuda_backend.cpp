@@ -147,11 +147,11 @@ auto CudaBackend::MatmulAdd(
     float* x, float* scratch, const float* in, const std::bfloat16_t* weight,
     int n, int m, int batch_size
 ) -> void {
-    TakeCopy();
+    const auto copy = TakeCopy();
     if (batch_size > 1 && tensor_cores_) {
-        matmul_add_bf16_gpu(
-            x, Rounded(static_cast<std::size_t>(batch_size) * m), in, weight, n, m, batch_size
-        );
+        const auto count = static_cast<std::size_t>(batch_size) * m;
+        auto* rounded = RoundedInput(in, count, count, copy);
+        matmul_add_bf16_gpu(x, rounded, in, weight, n, m, batch_size);
         return;
     }
     matmul_add_gpu(x, scratch, in, weight, n, m, batch_size);
@@ -195,10 +195,12 @@ auto CudaBackend::Attention(
 ) -> void {
     TakeCopy();
     if (batch_size > 1 && PromptAttention(head_dim)) {
+        const auto count = static_cast<std::size_t>(batch_size) * n_heads * head_dim;
         attn_prompt_bf16_gpu(
-            out, q, cache_k, cache_v, head_dim, n_heads, n_kv_heads, inputs_.Get<std::int32_t>(),
-            batch_size
+            out, Rounded(count), q, cache_k, cache_v, head_dim, n_heads, n_kv_heads,
+            inputs_.Get<std::int32_t>(), batch_size
         );
+        copy_ = {out, count};
         return;
     }
     attn_gpu(

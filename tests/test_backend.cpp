@@ -696,8 +696,35 @@ void TestRoundedCopies(Backends& backends) {
         }
     };
 
+    const size_t cache_count = static_cast<size_t>(kMaxSeqLen) * kv_dim;
+    const auto q = UploadTo(cuda, RandomFloats(rows * q_dim, -2.0f, 2.0f));
+    const auto cache_k = UploadTo(cuda, RandomBfloats(cache_count, -2.0f, 2.0f));
+    const auto cache_v = UploadTo(cuda, RandomBfloats(cache_count, -2.0f, 2.0f));
+    const auto scores = cuda.Allocate(rows * kHeads * kMaxSeqLen * sizeof(float));
+    const Producer attention = [&](float* out, int batch_size) {
+        cuda.SetInputs(std::vector<std::int32_t>(static_cast<size_t>(batch_size)), 0);
+        cuda.Attention(
+            out, scores.Get<float>(), q.Get<float>(), cache_k.Get<std::bfloat16_t>(),
+            cache_v.Get<std::bfloat16_t>(), kHeadDim, kHeads, kKvHeads, kMaxSeqLen, batch_size
+        );
+    };
+    const auto wo = random_weights(kDim, q_dim);
+    const Consumer matmul_add{
+        "matmul_add", prepare_sums,
+        [&](const float* in, int batch_size, int slot) {
+            const auto& sum = sums[static_cast<size_t>(slot)];
+            cuda.MatmulAdd(
+                sum.Get<float>(), scratch.Get<float>(), in, wo.Get<std::bfloat16_t>(), kDim,
+                q_dim, batch_size
+            );
+            return Read(cuda, sum, count);
+        }
+    };
+
     CheckRoundedCopy(cuda, "rmsnorm", rmsnorm, project_qkv, true);
     CheckRoundedCopy(cuda, "rmsnorm", rmsnorm, feed_forward, true);
+    CheckRoundedCopy(cuda, "rmsnorm", rmsnorm, matmul_add, true);
+    CheckRoundedCopy(cuda, "attention", attention, matmul_add);
 }
 
 void RunAll() {

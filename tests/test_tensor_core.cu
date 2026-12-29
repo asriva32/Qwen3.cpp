@@ -288,7 +288,12 @@ void CheckMatmulAdd(int n, int m, int batch_size) {
     const auto name = std::format("matmul_add {}x{} batch {}", n, m, batch_size);
     const auto bits = RoundAll(input);
     ExpectBits(name + " rounded input", rounded.Read(), bits);
-    ExpectNear(name, out.Read(), Reference(FromBits(bits), w.values(), n, m, batch_size, &residual));
+    const auto result = out.Read();
+    ExpectNear(name, result, Reference(FromBits(bits), w.values(), n, m, batch_size, &residual));
+
+    const DeviceBuffer<float> out2(residual);
+    matmul_add_bf16_gpu(out2.get(), AsBf16(rounded), nullptr, w.get(), n, m, batch_size);
+    ExpectSameFloats(name + " from the rounded input", out2.Read(), result);
     ++cases;
 }
 
@@ -404,10 +409,16 @@ void CheckPromptAttention(
     const DeviceBuffer<std::int32_t> start(std::vector<std::int32_t>{pos});
     const DeviceBuffer<float> out(static_cast<size_t>(batch_size) * q_dim);
     attn_prompt_bf16_gpu(
-        out.get(), q.get(), AsBf16(k), AsBf16(v), head_dim, n_heads, n_kv_heads, start.get(),
-        batch_size
+        out.get(), nullptr, q.get(), AsBf16(k), AsBf16(v), head_dim, n_heads, n_kv_heads,
+        start.get(), batch_size
     );
     const auto actual = out.Read();
+    const DeviceBuffer<float> out2(static_cast<size_t>(batch_size) * q_dim);
+    const DeviceBuffer<std::uint16_t> rounded(static_cast<size_t>(batch_size) * q_dim);
+    attn_prompt_bf16_gpu(
+        out2.get(), AsBf16(rounded), q.get(), AsBf16(k), AsBf16(v), head_dim, n_heads,
+        n_kv_heads, start.get(), batch_size
+    );
     const auto keys = FromBits(key_bits);
     const auto values = FromBits(value_bits);
     const auto rounded_query = FromBits(RoundAll(query));
@@ -416,6 +427,8 @@ void CheckPromptAttention(
         "prompt attention head_dim {}, {} heads, {} kv heads, pos {}, batch {}", head_dim,
         n_heads, n_kv_heads, pos, batch_size
     );
+    ExpectSameFloats(name + " with a rounded copy", out2.Read(), actual);
+    ExpectBits(name + " rounded copy", rounded.Read(), RoundAll(actual));
 
     double error = 0.0;
     std::vector<double> scores(kTile), output(head_dim), slack(head_dim);

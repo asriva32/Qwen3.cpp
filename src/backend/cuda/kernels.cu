@@ -1388,6 +1388,7 @@ __device__ void load_flash_tile(
 template <int kDimTiles>
 __global__ void __launch_bounds__(kFlashThreads) attention_prompt_bf16_kernel(
     float *out,
+    __nv_bfloat16 *rounded,
     const float *q,
     const __nv_bfloat16 *cache_k,
     const __nv_bfloat16 *cache_v,
@@ -1568,8 +1569,12 @@ __global__ void __launch_bounds__(kFlashThreads) attention_prompt_bf16_kernel(
             const int column = group * 16 + i % (kGroup * 16);
             const int token = first + warp * 16 + r;
             if (token < batch_size && column < head_dim) {
-                out[static_cast<size_t>(token) * q_stride + head * head_dim + column] =
-                    warp_scores[r * kFlashScoreStride + column - group * 16];
+                const auto index = static_cast<size_t>(token) * q_stride + head * head_dim + column;
+                const float value = warp_scores[r * kFlashScoreStride + column - group * 16];
+                out[index] = value;
+                if (rounded != nullptr) {
+                    rounded[index] = to_bfloat(value);
+                }
             }
         }
     }
@@ -1995,19 +2000,21 @@ void ffn_add_gpu(
 
 template <int kDimTiles>
 void launch_attention_prompt_bf16(
-    float *out, const float *q, const __nv_bfloat16 *k, const __nv_bfloat16 *v, int head_dim,
-    int n_heads, int n_kv_heads, const std::int32_t *start, int batch_size
+    float *out, __nv_bfloat16 *rounded, const float *q, const __nv_bfloat16 *k,
+    const __nv_bfloat16 *v, int head_dim, int n_heads, int n_kv_heads, const std::int32_t *start,
+    int batch_size
 ) {
     const dim3 grid((batch_size + kFlashTile - 1) / kFlashTile, n_heads);
     attention_prompt_bf16_kernel<kDimTiles>
         <<<grid, kFlashThreads, flash_shared_bytes<kDimTiles>()>>>(
-            out, q, k, v, head_dim, n_heads, n_kv_heads, start, batch_size
+            out, rounded, q, k, v, head_dim, n_heads, n_kv_heads, start, batch_size
         );
     CUDA_CHECK(cudaGetLastError());
 }
 
 void attn_prompt_bf16_gpu(
     float *out,
+    std::bfloat16_t *rounded,
     const float *q,
     const std::bfloat16_t *k,
     const std::bfloat16_t *v,
@@ -2019,16 +2026,25 @@ void attn_prompt_bf16_gpu(
 ) {
     const auto *keys = reinterpret_cast<const __nv_bfloat16*>(k);
     const auto *values = reinterpret_cast<const __nv_bfloat16*>(v);
+    auto *copy = reinterpret_cast<__nv_bfloat16*>(rounded);
     const int tiles = (head_dim + 15) / 16;
     if (tiles <= 1) {
-        launch_attention_prompt_bf16<1>(out, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size);
+        launch_attention_prompt_bf16<1>(
+            out, copy, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size
+        );
     } else if (tiles <= 2) {
-        launch_attention_prompt_bf16<2>(out, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size);
+        launch_attention_prompt_bf16<2>(
+            out, copy, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size
+        );
     } else if (tiles <= 4) {
-        launch_attention_prompt_bf16<4>(out, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size);
+        launch_attention_prompt_bf16<4>(
+            out, copy, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size
+        );
     } else if (tiles * 16 <= kPromptAttentionMaxHeadDim) {
         static_assert(kPromptAttentionMaxHeadDim == 8 * 16);
-        launch_attention_prompt_bf16<8>(out, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size);
+        launch_attention_prompt_bf16<8>(
+            out, copy, q, keys, values, head_dim, n_heads, n_kv_heads, start, batch_size
+        );
     } else {
         fprintf(
             stderr, "prompt attention supports head_dim up to %d, got %d\n",
@@ -2115,7 +2131,9 @@ void matmul_add_bf16_gpu(
     int m,
     int batch_size
 ) {
-    round_bf16_gpu(rounded, x, static_cast<size_t>(batch_size) * m);
+    if (x != nullptr) {
+        round_bf16_gpu(rounded, x, static_cast<size_t>(batch_size) * m);
+    }
     matmul_bf16_gpu(out, rounded, weights, n, m, batch_size, true);
 }
 
